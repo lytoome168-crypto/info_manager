@@ -1,0 +1,49 @@
+name: self-check
+
+# 仓库自证（Carter 2026-12-02 03:05 / 03:35）：
+#   零配置 clone -> freeze --check-only -> 全量测试 -> test_fresh_clone
+# Windows runner 是必须的：测试里有 msvcrt 写闸、PowerShell 弹窗桩、.cmd 入口。
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  self-check:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 清单自检（连跑两次，同哈希才算稳）
+        shell: bash
+        run: |
+          python freeze.py --check-only
+          python freeze.py --check-only
+
+      - name: 全量测试
+        shell: bash
+        run: |
+          set -e
+          for f in tests/*.py; do
+            echo "== $f"
+            python "$f"
+          done
+
+      - name: 仓库自证（零配置 clone -> check -> 用例）
+        shell: bash
+        run: |
+          python tests/test_fresh_clone.py
+
+      - name: 失败时保留日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs
+          path: |
+            **/*.log
+          if-no-files-found: ignore
