@@ -38,10 +38,13 @@ def build_text(con: sqlite3.Connection, now: datetime.datetime) -> str:
         "select count(*) from tasks where status in ('todo','in_progress') and due_date = ?",
         (d,)).fetchone()[0]
 
+    # 用**消息时间** sent_at，不用 created_at（那是扫描戳）——Armand 2026-12-02 01:59：
+    # 回溯导入 94,599 行之后的第一份简报会写"昨天新增候选 1102 条"，用户会以为群里炸了
     cand_new = con.execute(
-        "select count(*) from candidates where related=1 and created_at >= ?", (cut,)).fetchone()[0]
+        "select count(*) from candidates where related=1 and sent_at is not null and sent_at >= ?",
+        (cut,)).fetchone()[0]
     cand_mention = con.execute(
-        "select count(*) from candidates where related=1 and created_at >= ? "
+        "select count(*) from candidates where related=1 and sent_at is not null and sent_at >= ? "
         "  and reason in ('mention','mention_by_service','mention_broadcast')", (cut,)).fetchone()[0]
 
     urgent = con.execute(
@@ -68,9 +71,16 @@ def build_text(con: sqlite3.Connection, now: datetime.datetime) -> str:
 
 
 def schedule_at(now: datetime.datetime) -> str:
-    """简报的投放时刻：当天 08:00（已过则下一次 08:00 也还是当天，由调用方决定）。"""
+    """投放时刻 = **max(当天 08:00, now)**（Armand 2026-12-02 01:59）。
+
+    原来的实现固定写当天 08:00：09:00 或 23:59 手工生成时它指向过去，
+    调度层按"到点就发"就会立刻发；23:59 那次还直接撞进 23:00–08:00 静默段。
+    取 max 之后，早于 08:00 生成就等到 08:00；晚于 08:00 生成就当场发（不再"补一个过去的时间"）。
+    静默段由 outbox/daemon 既有规则处理，这里不重复实现。
+    """
     t = now.astimezone(TZ)
-    return t.replace(hour=DIGEST_HOUR, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+    eight = t.replace(hour=DIGEST_HOUR, minute=0, second=0, microsecond=0)
+    return (eight if t < eight else t).isoformat(timespec="seconds")
 
 
 def ensure(con: sqlite3.Connection, now: datetime.datetime, *, dry_run: bool = True) -> dict:
