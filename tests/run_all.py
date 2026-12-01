@@ -48,16 +48,20 @@ def main() -> int:
         fail_n = int(m_fail.group(1)) if m_fail else 0
         if r.returncode != 0 or fail_n > 0:
             failed += 1
-            failures.append((f.name, out.strip().splitlines()[-3:]))
+            # 编码失败与断言失败分开标（Armand 2026-12-02 05:51）：
+            # 新增用例忘了 reconfigure 时，GBK 控制台下它自己会崩，现象是"这一条红、其余绿"，
+            # 看起来像这条用例坏了——标成 ENCODING 能省下一次误查。
+            kind = "ENCODING" if "UnicodeEncodeError" in out else "ASSERT"
+            failures.append((f"{f.name}", out.strip().splitlines()[-3:], kind))
         elif m_skip:
             skipped += int(m_skip.group(1))
         elif m_fail:
             passed += 1
         else:
             failed += 1
-            failures.append((f.name, ["缺少结尾声明（FAILS n / SKIPPED n）——结果不可判"]))
-    for name, tail in failures:
-        print(f"FAILED {name}")
+            failures.append((f.name, ["缺少结尾声明（FAILS n / SKIPPED n）——结果不可判"], "ASSERT"))
+    for name, tail, kind in failures:
+        print(f"FAILED[{kind}] {name}")
         for line in tail:
             print("    " + line[:160])
     print(f"SUMMARY pass={passed} fail={failed} skip={skipped} total={len(files)}")
