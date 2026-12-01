@@ -169,6 +169,32 @@ def main():
     body6 = _ics.from_db(c6, "week", NOW)
     rc += ok("同一条不进周日历（两边分工）", "UID:ancient@" not in body6)
 
+    # 14) 三类"非任务来源"都有人发；任务提醒不会被这条重复发（task_id 归属判断）
+    import candidates as _cand
+    c7 = db()
+    digest.ensure(c7, NOW, dry_run=False)                     # digest 行
+    c7.execute("""insert into outbox(to_channel, body, would_send_at, sent_at, muted, task_id, event,
+                   due_date, reason, dedupe_key, trigger)
+                   values ('qq-dm','候选体',?,NULL,0,NULL,'candidate',NULL,'mention','cand|x','mention')""",
+               (NOW.isoformat(),))
+    c7.execute("""insert into outbox(to_channel, body, would_send_at, sent_at, muted, task_id, event,
+                   due_date, reason, dedupe_key, trigger)
+                   values ('qq-dm','弹窗回退体',?,NULL,0,NULL,'toast_fallback',NULL,'x','toast_fb|x',NULL)""",
+               (NOW.isoformat(),))
+    c7.execute("""insert into outbox(to_channel, body, would_send_at, sent_at, muted, task_id, event,
+                   due_date, reason, dedupe_key, trigger)
+                   values ('qq-dm','任务提醒体',?,NULL,0,'t1','due_today',NULL,'x','t1|due','deadline')""",
+               (NOW.isoformat(),))
+    c7.commit()
+    stub = pathlib.Path(tempfile.mkdtemp()) / "mg.cmd"
+    stub.write_text("@echo off" + chr(10) + "echo ok" + chr(10), encoding="utf-8")
+    s7, f7, g7, w7, _ = notify_daemon._deliver_pending_outbox(
+        c7, "ccrpn", str(stub), NOW.isoformat(timespec="seconds"))
+    rows7 = dict(c7.execute("select dedupe_key, sent_at from outbox").fetchall())
+    rc += ok(f"三类非任务来源都被发（sent={s7}）",
+             s7 == 3 and all(v is not None for k, v in rows7.items() if not k.startswith("t1|")))
+    rc += ok(f"任务提醒不被这条重复发（sent_at={rows7.get('t1|due')}）", rows7.get("t1|due") is None)
+
     # 7) dry_run 不写库
     c3 = db()
     r7 = digest.ensure(c3, NOW, dry_run=True)
