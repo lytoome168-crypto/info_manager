@@ -28,10 +28,13 @@ jobs:
       - name: 全量测试
         shell: bash
         run: |
+          # 判据用**退出码**，不 grep "FAILS 0"：有些用例在没有前置条件时会 skip 并正常退出 0
+          # （test_serve_loopback 需要先 bootstrap；test_model_manifest 在无权重文件时 skip）。
+          # grep 会把"skip"判成红，那不是它要说的事。
           set -e
           for f in tests/*.py; do
             echo "== $f"
-            python "$f"
+            python "$f" > /tmp/out.txt 2>&1 || { cat /tmp/out.txt; echo "FAILED: $f"; exit 1; }
           done
 
       - name: 仓库自证（零配置 clone -> check -> 用例）
