@@ -10,7 +10,7 @@
 
 | 前端页面 | 前端调用（需确认） | 后端端点 | 说明 |
 |---|---|---|---|
-| 今日 | `GET /api/bootstrap` ? | `GET /api/today` | 今日到期/逾期任务；`/api/bootstrap` 是聚合端点，见第二节 |
+| 今日 | `GET /api/bootstrap` ? ⛔ **未实现** | `GET /api/today` | 今日到期/逾期任务；`/api/bootstrap` 是**新增**聚合端点，当前返回 404，见第二节 |
 | 今日 | `POST /api/tasks` ? | `POST /api/task` | 建任务；**必须带 `idempotency_key`** |
 | 任务卡 | `PATCH /api/tasks/:id` ? | `POST /api/task/<id>/status` | 改状态（不是 PATCH 语义，改的是状态机） |
 | 任务卡 | `POST /api/tasks/:id/mute` ? | `POST /api/task/<id>/mute` | 静音 |
@@ -25,7 +25,7 @@
 | AI 面板 | `GET /api/ask/answer?q=` | `GET /api/ask/answer?q=` | 三个快捷问题；无依据返回 `no_evidence` |
 | 日历导出 | `GET /api/ics?range=week` | `GET /api/ics?range=week\|month\|all` | 响应头 `X-Window: <floor>..<end>` |
 
-## 二、`/api/bootstrap`（聚合端点，尚未实现）
+## 二、`/api/bootstrap`（**新增**端点；当前 `GET` 返回 404）
 
 前端如果一次要"今日 + 候选 + 群设置 + 设置"，逐个打 4 个请求在手机上会慢。适配层可以提供一个聚合端点：
 
@@ -40,6 +40,10 @@ GET /api/bootstrap
 }
 ```
 **它只是聚合，不改任何单端点语义**；单个端点仍是唯一真相，聚合层坏了不影响它们。
+
+> 口径提醒（Armand 2026-12-02 02:49）：第一节表格"前端调用"列写 `GET /api/bootstrap`、第三列写 `GET /api/today`，
+> 同一行里"前端要的那个不存在、后端给的这个存在"。**扫这张表实现聚合层时，不要把第一列当成已有端点。**
+> 端点存在性判法：`404 = 没有路由`；`400/401/409/503 = 路由在、参数或状态不对`（逐个真起 serve 探过）。
 
 ## 三、字段映射（后端 → 前端）
 
