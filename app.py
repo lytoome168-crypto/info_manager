@@ -810,6 +810,21 @@ def cmd_candidates(args) -> int:
     return 0
 
 
+def cmd_digest(args) -> int:
+    import datetime as _dt
+    import digest as dg
+    con = sqlite3.connect(args.db)
+    try:
+        env_now = os.environ.get("APP_NOW")
+        now = (_dt.datetime.fromisoformat(env_now) if env_now
+               else _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=8))))
+        res = dg.ensure(con, now, dry_run=args.dry_run)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+    finally:
+        con.close()
+
+
 def cmd_serve(args) -> int:
     import serve
     argv = ["--db", args.db, "--port", str(args.port)]
@@ -869,8 +884,8 @@ def cmd_bootstrap(args) -> int:
 def main(argv) -> int:
     p = argparse.ArgumentParser(prog="profile_app")
     p.add_argument("cmd", choices=["preflight", "init", "fixtures", "import", "derive",
-                                   "seed", "export", "verify", "conflicts", "task", "sync", "notify", "candidates", "serve",
-                                   "bootstrap"])
+                                   "seed", "export", "verify", "conflicts", "task", "sync", "notify", "candidates",
+                                   "digest", "serve", "bootstrap"])
     p.add_argument("--db", default="data/profile.db")
     p.add_argument("--out", default="out")
     p.add_argument("--md")
@@ -893,7 +908,8 @@ def main(argv) -> int:
     table = {"preflight": cmd_preflight, "init": cmd_init, "fixtures": cmd_fixtures,
              "import": cmd_import, "derive": cmd_derive, "seed": cmd_seed, "export": cmd_export,
              "verify": cmd_verify, "conflicts": cmd_conflicts, "task": cmd_task,
-             "sync": cmd_sync_md, "notify": cmd_notify, "candidates": cmd_candidates, "serve": cmd_serve, "bootstrap": cmd_bootstrap}
+             "sync": cmd_sync_md, "notify": cmd_notify, "candidates": cmd_candidates, "digest": cmd_digest,
+             "serve": cmd_serve, "bootstrap": cmd_bootstrap}
     return table[a.cmd](a)
 
 
