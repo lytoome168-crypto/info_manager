@@ -87,6 +87,41 @@ def main():
     rc += ok(f"第1行含到期数与逾期数（{r6['lines'][0]}）",
              "今天到期 1 件" in r6["lines"][0] and "逾期 1 件" in r6["lines"][0])
 
+    # 8) 用消息时间 sent_at，不用扫描戳 created_at（Armand 2026-12-02 01:59）
+    c8 = db()
+    old = "2026-10-01T10:00:00+08:00"
+    for i in range(100):
+        c8.execute("insert into candidates(platform,conv_id,source_key,sent_at,reason,related,popup,"
+                   "group_state,snippet,created_at,aged,backfill) values "
+                   "('qq','c1',?,?,'mention',1,0,'unset','x',?,0,1)",
+                   (f"c1|{old}|{i}", old, NOW.isoformat()))     # created_at 是"刚刚扫描"
+    c8.commit()
+    r8 = digest.ensure(c8, NOW, dry_run=True)
+    rc += ok(f"回溯导入的旧消息不计入『昨天新增候选』（{r8['lines'][1]}）",
+             "0 条" in r8["lines"][1] or "昨天新增候选 0" in r8["lines"][1])
+
+    # 9) 新鲜消息才计入
+    fresh = (NOW - datetime.timedelta(hours=2)).isoformat()
+    c9 = db()
+    c9.execute("insert into candidates(platform,conv_id,source_key,sent_at,reason,related,popup,"
+               "group_state,snippet,created_at,aged,backfill) values "
+               "('qq','c1','k1',?,'mention',1,0,'unset','x',?,0,0)", (fresh, NOW.isoformat()))
+    c9.commit()
+    r9 = digest.ensure(c9, NOW, dry_run=True)
+    rc += ok(f"新鲜消息计入（{r9['lines'][1]}）", "新增候选 1 条" in r9["lines"][1]
+             and "点名 1 条" in r9["lines"][1])
+
+    # 10) schedule_at = max(当天08:00, now)
+    early = datetime.datetime(2026, 12, 2, 0, 1, tzinfo=TZ)
+    late = datetime.datetime(2026, 12, 2, 9, 0, tzinfo=TZ)
+    night = datetime.datetime(2026, 12, 2, 23, 59, tzinfo=TZ)
+    rc += ok(f"00:01 生成 -> 等到 08:00（{digest.schedule_at(early)}）",
+             digest.schedule_at(early) == "2026-12-02T08:00:00+08:00")
+    rc += ok(f"09:00 生成 -> 不指向过去（{digest.schedule_at(late)}）",
+             digest.schedule_at(late) == "2026-12-02T09:00:00+08:00")
+    rc += ok(f"23:59 生成 -> 不低于 now（{digest.schedule_at(night)}）",
+             digest.schedule_at(night) == "2026-12-02T23:59:00+08:00")
+
     # 7) dry_run 不写库
     c3 = db()
     r7 = digest.ensure(c3, NOW, dry_run=True)
