@@ -1,0 +1,229 @@
+-- profile-mvp schema v0.1  (M1 冻结形状v1.4; 不入真数据，仅骨架)
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+
+-- 1) 源记录镜像：主键=四元组；只 INSERT OR IGNORE + 冲突表，永不 UPDATE 源行
+CREATE TABLE IF NOT EXISTS records (
+  platform      TEXT NOT NULL CHECK (platform IN ('qq','dingtalk','wechat')),
+  conv_id       TEXT NOT NULL,
+  sent_at       TEXT,                      -- 平台时间；NULL => sent_time_unknown
+  rowid         INTEGER NOT NULL,
+  sender_id     TEXT,
+  sender_unknown INTEGER NOT NULL DEFAULT 0,
+  body          TEXT,
+  content_types TEXT,                      -- json array
+  addressee     TEXT,
+  content_hash  TEXT NOT NULL,
+  hash12        TEXT NOT NULL,             -- 源给的 hash 前 12 位，绝不自己重算
+  captured_at   TEXT NOT NULL,             -- 契约字段：绝不替代 sent_at
+  source_ref    TEXT,
+  evidence      TEXT NOT NULL CHECK (evidence IN ('observed','reported')),
+  manifest_sha  TEXT NOT NULL,             -- 引用必须可回溯到批次 MANIFEST
+  imported_at   TEXT NOT NULL,
+  PRIMARY KEY (platform, conv_id, sent_at, rowid)
+);
+CREATE INDEX IF NOT EXISTS ix_records_conv_time ON records(platform, conv_id, sent_at);
+-- 洞1修正：SQLite 的 PK 对 NULL 不去重，(sent_at IS NULL) 的行会重复导入
+CREATE UNIQUE INDEX IF NOT EXISTS ux_records_no_ts
+  ON records(platform, conv_id, rowid) WHERE sent_at IS NULL;
+
+-- 2) 导入冲突：--accept-conflicts 覆盖时旧正文整条留档，不抹历史
+CREATE TABLE IF NOT EXISTS record_conflicts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  platform TEXT NOT NULL, conv_id TEXT NOT NULL, sent_at TEXT, rowid INTEGER NOT NULL,
+  old_hash12 TEXT NOT NULL, new_hash12 TEXT NOT NULL, old_body TEXT,
+  detected_at TEXT NOT NULL, accepted_at TEXT,
+  times_seen INTEGER NOT NULL DEFAULT 1,
+  last_seen_at TEXT
+);
+-- 同一条冲突重复出现只累加 times_seen，不再新增行（C3 幂等在冲突分支也必须成立）
+CREATE UNIQUE INDEX IF NOT EXISTS ux_conflicts
+  ON record_conflicts(platform, conv_id, rowid, coalesce(sent_at,''), old_hash12, new_hash12);
+
+-- 3) 水位：F9 冻结形状 = per-conv rows_scope；floor + 回补标记
+CREATE TABLE IF NOT EXISTS watermarks (
+  platform TEXT NOT NULL, conv_id TEXT NOT NULL,
+  floor_rowid INTEGER, last_seen_rowid INTEGER,
+  rows_total INTEGER NOT NULL DEFAULT 0,
+  rows_included INTEGER NOT NULL DEFAULT 0,
+  rows_excluded INTEGER NOT NULL DEFAULT 0,
+  missing_pages INTEGER NOT NULL DEFAULT 0,
+  backfill_needed INTEGER NOT NULL DEFAULT 0,
+  coverage TEXT NOT NULL CHECK (coverage IN ('partial','unknown')),  -- 没有 full；相对平台全局
+  -- owner 19:31 / Carter 19:38：coverage 这一列有两种读法，必须自带解释
+  scope TEXT CHECK (scope IS NULL OR scope = 'account_visible'),
+  platform_completeness TEXT
+    CHECK (platform_completeness IS NULL
+           OR platform_completeness IN ('complete_in_scope','most_plus_incremental')),
+  -- Carter 20:24：R13 只允许一个分母——导入时信封的声明快照；seed 不得改它
+  envelope_platform_completeness TEXT
+    CHECK (envelope_platform_completeness IS NULL
+           OR envelope_platform_completeness IN ('complete_in_scope','most_plus_incremental')),
+  manifest_sha TEXT NOT NULL, last_scan_at TEXT NOT NULL,
+  PRIMARY KEY (platform, conv_id),
+  -- 同口径（Carter 19:42）：missing_pages 是相对账号可见源库的缺页，
+  -- 所以"账号可见内完整"与"缺了页"不能同时成立
+  CHECK (platform_completeness IS NULL OR platform_completeness <> 'complete_in_scope'
+         OR missing_pages = 0)
+);
+
+-- 4) 派生项：结论层。无 cites 只有 owner_authored 一类允许
+CREATE TABLE IF NOT EXISTS derived (
+  item_id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('profile','task','learning','promise','person_page','decision')),
+  origin TEXT NOT NULL CHECK (origin IN ('cited','owner_authored','inferred')),
+  cites TEXT NOT NULL DEFAULT '[]',        -- json [{conv_id,sent_at,rowid,hash12}]
+  inferred INTEGER NOT NULL DEFAULT 0,
+  invalidated INTEGER NOT NULL DEFAULT 0,
+  invalidated_at TEXT,
+  invalidated_reason TEXT
+    CHECK (invalidated_reason IS NULL OR invalidated_reason IN ('row_gone','hash_mismatch','missing_pages','row_changed')),
+  -- 报告层把握度落库（Carter 17:24 裁定收 Armand 的加列方案）：
+  -- 与 invalidated* 同事务写入；不改三选一、不改 M1 文本。
+  verify_disposition TEXT
+    CHECK (verify_disposition IS NULL OR verify_disposition
+           IN ('gone_likely','unknown_coverage','never_captured','not_applicable')),
+  -- C10g：三份数据分开存，explain 才能答"用户到底改过没有"
+  pinned_defaults TEXT NOT NULL DEFAULT '{}',
+  pinned INTEGER NOT NULL DEFAULT 0,
+  pinned_fields TEXT NOT NULL DEFAULT '[]',
+  overrides TEXT NOT NULL DEFAULT '{}',
+  payload TEXT NOT NULL,                   -- json
+  authored_by TEXT, authored_at TEXT,      -- owner_authored 必须齐
+  repeat_of TEXT REFERENCES derived(item_id),
+  derive_version TEXT NOT NULL,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  CHECK (origin <> 'owner_authored' OR (authored_by='owner' AND authored_at IS NOT NULL AND pinned=1)),
+  CHECK ((invalidated = 0 AND invalidated_at IS NULL AND invalidated_reason IS NULL)
+      OR (invalidated = 1 AND invalidated_at IS NOT NULL AND invalidated_reason IS NOT NULL)),
+  CHECK (json_valid(cites)),
+  -- cited/inferred 必须至少 1 条引用；owner_authored 才允许空
+  CHECK (origin = 'owner_authored' OR json_array_length(cites) >= 1)
+);
+
+-- 5) 任务：状态机在代码里写死，DB 只做约束兜底
+CREATE TABLE IF NOT EXISTS tasks (
+  item_id TEXT PRIMARY KEY REFERENCES derived(item_id),
+  intent_sha TEXT NOT NULL,                -- intent_norm.py 的 sha256，唯一基准
+  origin_ref TEXT NOT NULL,                -- 产生它的记录四元组串或 owner_authored
+  due_date TEXT,                           -- YYYY-MM-DD (Asia/Shanghai 仅用于判定，输出带 +08:00)
+  status TEXT NOT NULL CHECK (status IN ('todo','in_progress','done','closed')),
+  duplicate_intent INTEGER NOT NULL DEFAULT 0,
+  muted INTEGER NOT NULL DEFAULT 0,         -- 静音：该任务不再产生 would_send
+  important INTEGER NOT NULL DEFAULT 0      -- PWA「标重要」
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_tasks_active
+  ON tasks(origin_ref, intent_sha, due_date) WHERE status IN ('todo','in_progress');
+-- 洞2修正：due_date 为 NULL 时上面的索引不生效（NULL 互不相等）
+CREATE UNIQUE INDEX IF NOT EXISTS ux_tasks_active_nodue
+  ON tasks(origin_ref, intent_sha) WHERE status IN ('todo','in_progress') AND due_date IS NULL;
+
+-- 6) 派生运行：缓存键 = JSON 规范化 sha256(contract_version,prompt_sha,input_sha,derive_version)
+CREATE TABLE IF NOT EXISTS runs (
+  fingerprint TEXT PRIMARY KEY,
+  contract_version TEXT NOT NULL, prompt_sha TEXT NOT NULL,
+  input_sha TEXT NOT NULL, derive_version TEXT NOT NULL,
+  model_id TEXT, provider TEXT,            -- rules 模式为 NULL（默认离线）
+  model_called INTEGER NOT NULL DEFAULT 0, -- C5 判据：缓存命中时该计数不得增加
+  model_calls_delta INTEGER NOT NULL DEFAULT 0, -- 本次运行调用了几次模型（命中=0，miss>=1）
+  output_sha TEXT, started_at TEXT NOT NULL, finished_at TEXT, cache_hit INTEGER NOT NULL DEFAULT 0
+);
+
+-- 5b) 群配置（R1：没有全局静默默认；每群单独配置、新群默认静默可改、跨群不继承）
+CREATE TABLE IF NOT EXISTS groups (
+  platform TEXT NOT NULL, conv_id TEXT NOT NULL,
+  -- unset = 从未设置过（与"显式设为只收集"是两件事，R1 要求区分）
+  state TEXT NOT NULL DEFAULT 'unset'
+    CHECK (state IN ('unset','collect_only','audible')),
+  updated_at TEXT,
+  note TEXT,
+  PRIMARY KEY (platform, conv_id)
+);
+
+-- 5c) 候选集：群消息里"与他直接相关"的条目（R2′）。与是否弹窗分离存储。
+CREATE TABLE IF NOT EXISTS candidates (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  platform TEXT NOT NULL, conv_id TEXT NOT NULL,
+  source_key TEXT NOT NULL UNIQUE,        -- conv_id|sent_at|rowid，防重复
+  reason TEXT NOT NULL,                   -- mention/order/deadline/announcement
+  related INTEGER NOT NULL DEFAULT 0,
+  popup INTEGER NOT NULL DEFAULT 0,       -- 由 groups.decide() 决定（R2′ 可无视静默）
+  group_state TEXT NOT NULL DEFAULT 'unset',
+  snippet TEXT,                           -- 只存触发片段，不存整条正文
+  created_at TEXT NOT NULL,
+  -- 过老（超新鲜度窗口）：只进档案、不弹。与"首扫回溯"分开统计（Carter 11:48）
+  aged INTEGER NOT NULL DEFAULT 0,
+  backfill INTEGER NOT NULL DEFAULT 0     -- 是否为首次回溯产物（不发）
+);
+
+-- 5d) 候选扫描水位（像 watermarks）：每群只扫新消息；首次回溯产物不许发
+CREATE TABLE IF NOT EXISTS candidate_cursors (
+  platform TEXT NOT NULL, conv_id TEXT NOT NULL,
+  last_sent_at TEXT, last_rowid INTEGER,
+  backfilled INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT,
+  PRIMARY KEY (platform, conv_id)
+);
+
+-- 6a-0) PWA 写操作幂等：同一个 idempotency_key 只生效一次，重放返回首次结果
+CREATE TABLE IF NOT EXISTS write_ops (
+  op_key TEXT PRIMARY KEY,
+  at TEXT NOT NULL,
+  path TEXT NOT NULL,
+  result TEXT NOT NULL,
+  actor TEXT NOT NULL DEFAULT 'owner'
+);
+
+-- 6a) 审计：撤回/复活这类"改变历史结论"的动作必须留痕（Carter 17:26 裁定：复活是显式命令）
+CREATE TABLE IF NOT EXISTS audit_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL
+    CHECK (action IN ('revive','invalidate_manual','accept_conflicts','reset_failed','pwa_write',
+                      'notify_send')),
+  item_id TEXT, detail TEXT
+);
+
+-- 6b) 学习卡：M1 里交互形态挂起，但表结构必须在，否则它等于从设计里消失
+CREATE TABLE IF NOT EXISTS learning (
+  item_id TEXT PRIMARY KEY REFERENCES derived(item_id),
+  card_id TEXT NOT NULL UNIQUE,
+  summary TEXT NOT NULL,
+  review_at TEXT,                    -- 复习日（b 形态；owner 未定 ad 前不改语义）
+  interval_days INTEGER,
+  last_reviewed_at TEXT,
+  suspended INTEGER NOT NULL DEFAULT 0   -- a/b 未定：默认挂起，不进验收通过率
+);
+
+-- 7) 督促 outbox：dry-run 只写不发
+CREATE TABLE IF NOT EXISTS outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  to_channel TEXT NOT NULL, body TEXT NOT NULL,
+  would_send_at TEXT NOT NULL, sent_at TEXT, muted INTEGER NOT NULL DEFAULT 0,
+  -- C9：事件触发提醒。去重键 = (task_id, due_date, event)；同一事件不重复。
+  task_id TEXT, event TEXT, due_date TEXT, reason TEXT,
+  dedupe_key TEXT,
+  -- Carter 00:55：重试必须可观测；"进程活着"不等于"该发的都发出去了"
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  next_retry_at TEXT,
+  gave_up INTEGER NOT NULL DEFAULT 0,
+  -- 默认静默时段（23:00–08:00）：窗口内的 would_send 记 deferred，08:00 后补发一次
+  deferred INTEGER NOT NULL DEFAULT 0,
+  -- 回执：我们拿不到阅读回执；sent_at 只表示"mingle 命令成功返回"
+  receipt TEXT,
+  -- 并发发送权（Armand 01:15）：先占坑再发，抢不到就跳过
+  claimed_at TEXT,
+  -- 触发来源（R2′）：mention/order/announcement/deadline；NULL 表示非 R2′ 触发，只允许 audible 群弹
+  trigger TEXT CHECK (trigger IS NULL OR trigger IN ('mention','order','announcement','deadline'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_outbox_event ON outbox(dedupe_key);
+
+-- 8) 人物归并：候选由数据层给，confirmed 只能 owner 主 DM
+CREATE TABLE IF NOT EXISTS person_link (
+  person_a TEXT NOT NULL, person_b TEXT NOT NULL,
+  cites TEXT NOT NULL, confidence REAL,
+  state TEXT NOT NULL CHECK (state IN ('candidate','confirmed','rejected')),
+  decided_by TEXT, decided_at TEXT,
+  PRIMARY KEY (person_a, person_b),
+  CHECK (state <> 'confirmed' OR decided_by='owner')
+);

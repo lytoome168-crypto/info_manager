@@ -1,0 +1,294 @@
+"""只读视图 + 受限写端点的本地 PWA 骨架。
+
+约束（设计 v1.0，owner 2026-12-01 10:03 全按建议）：
+- **只绑 127.0.0.1**；启动打印的地址来自 `server.socket.getsockname()`；
+- 启动生成**一次性 token**，注入页面；所有 POST 必须带 `X-PWA-Token`，否则 401；
+- 每次写：`write_ops` 幂等（同 `idempotency_key` 只生效一次，重放返回首次结果）
+  + `audit_log(action='pwa_write', actor='owner', detail=<source=pwa,path,op_key>)`；
+- 任务状态转移沿用 `app.py task` 的同一张合法表，非法转移 409；
+- 不配置 Cloudflare、不建 Tunnel、无账号体系。
+
+**token 的威胁模型（Armand 2026-12-01 12:54）**：`X-PWA-Token` 防的是**同一台机器上的其他进程**，
+不是远程用户。过隧道后，任何通过 Cloudflare Access 的浏览器都能从页面 `<meta>` 里拿到它。
+- 只有 owner 一个 Access 用户 → 可接受；
+- 将来给第二个人开 Access → 该 token 等同共享，届时改成每会话一次性、或明确"Access 通过即视为本人"。
+隧道本身**不需要**也不许把监听改成 0.0.0.0：出站连接就够。
+"""
+from __future__ import annotations
+
+import datetime
+import json
+import pathlib
+import re
+import secrets
+import sqlite3
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+TZ = datetime.timezone(datetime.timedelta(hours=8))
+BIND_HOST = "127.0.0.1"          # 唯一的监听地址（测试断言不含通配地址）
+TOKEN = secrets.token_urlsafe(18)
+DB_PATH = "data/profile.db"
+
+TRANSITIONS = {
+    ("todo", "in_progress"), ("todo", "done"), ("todo", "closed"),
+    ("in_progress", "todo"), ("in_progress", "done"), ("in_progress", "closed"),
+    ("done", "closed"),
+}
+STATUSES = ("todo", "in_progress", "done", "closed")
+
+PAGES = ("/", "/today", "/important", "/facets", "/settings")
+
+
+def _now() -> str:
+    return datetime.datetime.now(TZ).isoformat(timespec="seconds")
+
+
+def _connect(write: bool = False) -> sqlite3.Connection:
+    if write:
+        con = sqlite3.connect(DB_PATH, timeout=5)
+        con.execute("pragma busy_timeout=5000")
+    else:
+        con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def _rows(sql: str, args=()) -> list[dict]:
+    con = _connect()
+    try:
+        return [dict(r) for r in con.execute(sql, args)]
+    finally:
+        con.close()
+
+
+def api_payload(path: str) -> dict:
+    today = datetime.datetime.now(TZ).date().isoformat()
+    if path == "/api/today":
+        return {"today": today, "items": _rows(
+            "select item_id, status, due_date, muted, important from tasks "
+            "where status in ('todo','in_progress') and due_date is not null and due_date <= ? "
+            "order by due_date", (today,))}
+    if path == "/api/important":
+        return {"items": _rows(
+            "select item_id, status, due_date, important from tasks "
+            "where coalesce(important,0)=1 order by due_date")}
+    if path == "/api/facets":
+        return {"items": _rows(
+            "select item_id, kind, origin, invalidated from derived order by item_id")}
+    m = re.fullmatch(r"/api/group/([^/]+)/([^/]+)/state", path)
+    if m:
+        platform, conv_id = m.group(1), m.group(2)
+        rows = _rows("select state, updated_at from groups where platform=? and conv_id=?",
+                     (platform, conv_id))
+        # 没有行 => 显式返回 'unset'，不折叠成默认值（C18-1）
+        return {"platform": platform, "conv_id": conv_id,
+                "state": rows[0]["state"] if rows else "unset",
+                "updated_at": rows[0]["updated_at"] if rows else None,
+                "stored": bool(rows)}
+    if path == "/api/groups":
+        return {"items": _rows("select platform, conv_id, state, updated_at, note from groups "
+                               "order by platform, conv_id"),
+                "states": ["unset", "collect_only", "audible"],
+                "default_for_new_group": "collect_only_behavior_but_stored_as_unset"}
+    if path.startswith("/api/task/") and path.endswith("/status"):
+        item_id = path.split("/")[3]
+        rows = _rows("select item_id, status from tasks where item_id=?", (item_id,))
+        if not rows:
+            return {"error": "not_found"}
+        return {"item": rows[0]}
+    if path == "/api/settings":
+        return {"quiet_hours": "23:00-08:00", "readonly_writes": False,
+                "token_required": True, "source": "pwa"}
+    return {"error": "not_found"}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code: int, body: bytes, ctype: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, code: int, payload: dict) -> None:
+        self._send(code, json.dumps(payload, ensure_ascii=False).encode(), "application/json")
+
+    def do_GET(self):                      # noqa: N802
+        path = self.path.split("?")[0]
+        if path.startswith("/api/"):
+            payload = api_payload(path)
+            # 未知 /api：404，不用 200+error（Carter 11:05 第 2 条）
+            self._json(200 if payload.get("error") != "not_found" else 404, payload)
+            return
+        if path not in PAGES:
+            self._send(404, b"not found", "text/plain")
+            return
+        title = {"/": "今日", "/today": "今日", "/important": "重要",
+                 "/facets": "分面", "/settings": "设置"}.get(path, path)
+        links = "".join(f"<li><a href='{p}'>{p}</a></li>" for p in PAGES)
+        html = (f"<!doctype html><meta charset='utf-8'><title>{title}</title>"
+                f"<h1>{title}</h1><p>只读视图 + 受限写端点（POST 需 X-PWA-Token）</p>"
+                f"<meta name='pwa-token' content='{TOKEN}'>"
+                f"<ul>{links}</ul>")
+        self._send(200, html.encode(), "text/html; charset=utf-8")
+
+    def do_POST(self):                     # noqa: N802
+        if self.headers.get("X-PWA-Token") != TOKEN:
+            self._json(401, {"ok": False, "error": "token_required"})
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except ValueError:
+            self._json(400, {"ok": False, "error": "bad_json"})
+            return
+        path = self.path.split("?")[0]
+        try:
+            code, payload = handle_write(path, body)
+        except sqlite3.Error as exc:
+            code, payload = 500, {"ok": False, "error": f"db:{exc}"}
+        self._json(code, payload)
+
+    def log_message(self, *_a):
+        return
+
+
+def _audit(con, path: str, op_key: str, extra: dict) -> None:
+    detail = json.dumps(dict(extra, source="pwa", path=path, op_key=op_key), ensure_ascii=False)
+    con.execute("""insert into audit_log(at,actor,action,item_id,detail) values (?,?,?,?,?)""",
+                (_now(), "owner", "pwa_write", extra.get("item_id"), detail))
+
+
+def handle_write(path: str, body: dict) -> tuple[int, dict]:
+    op_key = body.get("idempotency_key")
+    if not op_key or not isinstance(op_key, str):
+        return 400, {"ok": False, "error": "idempotency_key_required"}
+
+    con = _connect(write=True)
+    try:
+        # 幂等：同 key 重放 -> 返回首次结果（并发下靠主键冲突只写一次）
+        prev = con.execute("select result from write_ops where op_key=?", (op_key,)).fetchone()
+        if prev:
+            con.close()
+            return 200, dict(json.loads(prev["result"]), replayed=True)
+
+        if path == "/api/task" and body.get("title"):
+            item_id = body.get("item_id") or f"pwa:{op_key[:8]}"
+            due = body.get("due_date")
+            con.execute("""insert into derived(item_id,kind,origin,cites,authored_by,authored_at,pinned,
+                           payload,derive_version,created_at,updated_at)
+                           values (?,?,?,?,?,?,?,?,?,?,?)
+                           on conflict(item_id) do nothing""",
+                        (item_id, "task", "owner_authored", "[]", "owner", _now(), 1,
+                         json.dumps({"title": body["title"], "due_date": due}, ensure_ascii=False),
+                         "pwa-1", _now(), _now()))
+            con.execute("""insert into tasks(item_id,intent_sha,origin_ref,due_date,status,important)
+                           values (?,?,?,?,?,?)
+                           on conflict(item_id) do nothing""",
+                        (item_id, f"pwa:{op_key}", f"pwa:{op_key}", due, "todo",
+                         1 if body.get("important") else 0))
+            result = {"ok": True, "item_id": item_id, "created": True}
+            _audit(con, path, op_key, {"item_id": item_id})
+
+        elif re.fullmatch(r"/api/task/[^/]+/status", path):
+            item_id = path.split("/")[3]
+            to = body.get("to")
+            row = con.execute("select status from tasks where item_id=?", (item_id,)).fetchone()
+            if row is None:
+                con.close()
+                return 404, {"ok": False, "error": "task_not_found"}
+            if to not in STATUSES:
+                con.close()
+                return 400, {"ok": False, "error": "bad_status"}
+            if (row["status"], to) not in TRANSITIONS:
+                con.close()
+                return 409, {"ok": False, "error": "illegal_transition",
+                             "from": row["status"], "to": to}
+            con.execute("update tasks set status=? where item_id=?", (to, item_id))
+            result = {"ok": True, "item_id": item_id, "from": row["status"], "to": to}
+            _audit(con, path, op_key, {"item_id": item_id, "from": row["status"], "to": to})
+
+        elif re.fullmatch(r"/api/group/[^/]+/[^/]+/state", path):
+            _, _, _, platform, conv_id, _ = path.split("/")
+            state = body.get("state")
+            if state not in ("unset", "collect_only", "audible"):
+                con.close()
+                return 400, {"ok": False, "error": "bad_state",
+                             "allowed": ["unset", "collect_only", "audible"]}
+            con.execute("""insert into groups(platform, conv_id, state, updated_at)
+                           values (?,?,?,?)
+                           on conflict(platform,conv_id) do update set
+                             state=excluded.state, updated_at=excluded.updated_at""",
+                        (platform, conv_id, state, _now()))
+            result = {"ok": True, "platform": platform, "conv_id": conv_id, "state": state}
+            _audit(con, path, op_key, {"item_id": f"{platform}/{conv_id}", "state": state})
+
+        elif re.fullmatch(r"/api/task/[^/]+/mute", path):
+            item_id = path.split("/")[3]
+            muted = 1 if body.get("muted") else 0
+            cur = con.execute("update tasks set muted=? where item_id=?", (muted, item_id))
+            if cur.rowcount == 0:
+                con.close()
+                return 404, {"ok": False, "error": "task_not_found"}
+            result = {"ok": True, "item_id": item_id, "muted": muted}
+            _audit(con, path, op_key, {"item_id": item_id, "muted": muted})
+
+        elif re.fullmatch(r"/api/task/[^/]+/important", path):
+            item_id = path.split("/")[3]
+            important = 1 if body.get("important") else 0
+            cur = con.execute("update tasks set important=? where item_id=?", (important, item_id))
+            if cur.rowcount == 0:
+                con.close()
+                return 404, {"ok": False, "error": "task_not_found"}
+            result = {"ok": True, "item_id": item_id, "important": important}
+            _audit(con, path, op_key, {"item_id": item_id, "important": important})
+
+        else:
+            con.close()
+            return 404, {"ok": False, "error": "not_found"}
+
+        con.execute("insert into write_ops(op_key, at, path, result) values (?,?,?,?)",
+                    (op_key, _now(), path, json.dumps(result, ensure_ascii=False)))
+        con.commit()
+        con.close()
+        return 200, result
+    except sqlite3.IntegrityError:
+        # 并发同 key：另一进程已写入，读回它的结果
+        con.rollback()
+        prev = con.execute("select result from write_ops where op_key=?", (op_key,)).fetchone()
+        con.close()
+        if prev:
+            return 200, dict(json.loads(prev["result"]), replayed=True)
+        return 409, {"ok": False, "error": "conflict"}
+    except BaseException:
+        con.rollback()
+        con.close()
+        raise
+
+
+def main(argv) -> int:
+    global DB_PATH
+    port = 8765
+    for i, a in enumerate(argv):
+        if a == "--db" and i + 1 < len(argv):
+            DB_PATH = argv[i + 1]
+        if a == "--port" and i + 1 < len(argv):
+            port = int(argv[i + 1])
+    server = ThreadingHTTPServer((BIND_HOST, port), Handler)
+    host, real_port = server.socket.getsockname()[:2]
+    print(f"serve bind={host}:{real_port} db={DB_PATH} token={TOKEN}", flush=True)
+    # 读端点无鉴权：公网暴露必须由 Cloudflare Access 承担（Armand 2026-12-01 12:58）
+    print("WARN 读端点(GET)无鉴权，仅 POST 校验 token；对外暴露前必须先配好 Access，"
+          "并先用不带凭据的外部请求确认得到 302/403 而不是 200", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
