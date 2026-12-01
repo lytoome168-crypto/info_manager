@@ -17,6 +17,13 @@ def ok(label, cond):
 
 def main():
     rc = 0
+    if not REF.exists():
+        # models/ 被 .gitignore 忽略（权重受研究许可限制，不进仓库）——任何 clone / CI runner
+        # 上都没有这个文件。缺它就 skip，而不是 FAIL（Armand 2026-12-02 04:05：
+        # 否则"合入后 CI 首跑必红"，红因不是代码）。adapter 的行为仍由下面几条无权重用例覆盖。
+        print("skip: 无 models/MODEL.sha256.ref（权重不进仓库，CI/新 clone 上必然没有）")
+        _no_ref_checks()
+        return 0
     ref = {}
     for line in REF.read_text(encoding="utf-8").splitlines():
         if line.startswith("#") or not line.strip():
@@ -63,6 +70,21 @@ def main():
 
     print("FAILS", rc)
     return 1 if rc else 0
+
+
+def _no_ref_checks():
+    """没有 ref 时仍要验的：没有权重文件时**推理**必须显式抛错，不许静默返回空串。
+
+    构造阶段允许成功（adapter 是骨架，enabled=False 时为 no-op）；抛错点在 generate()。
+    """
+    try:
+        m = LocalModel(path=ROOT / "models" / "nope.gguf", manifest=None, enabled=True)
+        m.generate("x")
+        ok("无权重文件时 generate 必须抛", False)
+    except ModelUnavailable:
+        ok("无权重文件时 generate 抛 ModelUnavailable（不静默）", True)
+    except Exception as exc:                       # noqa: BLE001
+        ok(f"generate 抛的是 ModelUnavailable（实际 {type(exc).__name__}）", False)
 
 
 if __name__ == "__main__":
