@@ -4,6 +4,7 @@
   let toastTimer;
   let longPressTimer;
   let longPressTriggered = false;
+  let settingsDraftDirty = false;
 
   const statusLabel = { todo: '待处理', in_progress: '处理中', done: '已完成', closed: '已关闭' };
   const policyLabel = { unset: '未设置', collect: '只收集', speak: '可出声' };
@@ -46,6 +47,34 @@
   const unreadCount = () => state.candidates.filter(item => item.unread).length;
   const todayCount = () => state.tasks.filter(task => task.due === 'today' && task.status !== 'done' && task.status !== 'closed').length;
   const overdueCount = () => state.tasks.filter(task => task.due.startsWith('overdue') && task.status !== 'done' && task.status !== 'closed').length;
+  const hitGroupCount = () => state.groups.filter(group => group.hits > 0).length;
+
+  const hero = (kind, metric, note) => `<section class="hero-band hero-${kind}" aria-label="页面摘要"><div class="hero-copy"><strong>${escapeHTML(metric)}</strong><span>${escapeHTML(note)}</span></div></section>`;
+  const taskPriority = task => task.due.startsWith('overdue') ? 0 : task.due === 'today' ? 1 : 2;
+  const sortTasks = tasks => [...tasks].sort((a, b) => taskPriority(a) - taskPriority(b) || String(a.dueLabel).localeCompare(String(b.dueLabel), 'zh-CN'));
+  const answerFor = question => {
+    const candidates = [...state.candidates].sort((a, b) => (candidateTimeRank[b.time] || 0) - (candidateTimeRank[a.time] || 0));
+    const evidence = candidates.slice(0, 3).map(candidate => ({
+      group: candidate.group,
+      time: candidate.time,
+      quote: candidate.quote.replace(/[“”]/g, '')
+    }));
+    if (!evidence.length) return { conclusion: '没有找到依据', evidence: [] };
+    const conclusion = question === '今天先做什么'
+      ? `先处理 ${overdueCount() ? `${overdueCount()} 件逾期任务` : `${todayCount()} 件今天到期任务`}`
+      : question === '这周我答应了什么'
+        ? `本周有 ${state.summary?.importantCandidates ?? state.candidates.filter(item => item.important).length} 条候选已标重要`
+        : `${hitGroupCount()} 个群有命中，先检查提醒策略`;
+    return { conclusion, evidence };
+  };
+  const aiAnswerMarkup = question => {
+    const answer = answerFor(question);
+    return `<div class="ai-conclusion"><strong>${escapeHTML(answer.conclusion)}</strong>${answer.evidence.length ? `<div class="ai-evidence">${answer.evidence.map(item => `<button class="ai-evidence-row" type="button"><span><b>[${escapeHTML(item.group)}] ${escapeHTML(item.time)}</b><span>${escapeHTML(item.quote)}</span></span><span class="ai-arrow" aria-hidden="true">→</span></button>`).join('')}</div><small>依据 ${answer.evidence.length} 条 · 可点开原话</small>` : '<p>没有找到依据</p>'}</div>`;
+  };
+  const openAIPanel = () => {
+    const questions = ['今天先做什么', '这周我答应了什么', '哪个群该安静了'];
+    $('#sheet-root').innerHTML = `<div class="ai-backdrop" data-close-ai><section class="ai-panel" role="dialog" aria-modal="true" aria-label="问一句"><div class="ai-panel-handle"></div><div class="ai-panel-top"><strong>今天 · ${todayCount()} 件任务 · ${state.candidates.length} 条候选</strong><button class="ai-close" type="button" data-close-ai aria-label="关闭">×</button></div><div class="ai-questions">${questions.map(question => `<button type="button" class="ai-question" data-ai-question="${question}">${question}</button>`).join('')}</div><div class="ai-answer" data-ai-answer>${aiAnswerMarkup(questions[0])}</div><form class="ai-input-row" data-ai-form><input name="question" placeholder="直接说，比如“明天交表”" aria-label="输入问题"><button type="submit" aria-label="发送">→</button></form></section></div>`;
+  };
 
   async function request(url, options = {}) {
     const response = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...options });
@@ -78,41 +107,43 @@
   }
 
   function shell(content, quickAdd = false) {
-    return `<div class="app-shell"><main class="page">${content}</main>${quickAdd ? quickAddForm() : ''}${nav()}</div>`;
+    return `<div class="app-shell"><main class="page">${content}</main>${quickAdd ? quickAddForm() : ''}<button class="ai-launch" type="button" data-open-ai>问一句</button>${nav()}</div>`;
   }
 
   function quickAddForm() {
     return `<form class="quick-add" id="quick-add-form"><input name="title" autocomplete="off" maxlength="80" placeholder="+ 新任务" aria-label="新任务标题"><input class="quick-date" type="date" name="dueDate" aria-label="截止日，可留空"><button type="submit">添加</button></form>`;
   }
 
-  function pageHeader(eyebrow, title, lede = '') {
-    return `<header class="page-header"><div><p class="eyebrow">${eyebrow}</p><h1>${title}</h1>${lede ? `<p class="page-lede">${lede}</p>` : ''}</div><div class="logo-lockup">FORTUNA<span>ROSS SELF</span></div></header>`;
+  function pageHeader(kind, title, lede, metric, note) {
+    return `${hero(kind, metric, note)}<header class="page-header"><div><h1>${title}</h1>${lede ? `<p class="page-lede">${lede}</p>` : ''}</div></header>`;
   }
 
-  function taskRow(task) {
+  function taskRow(task, primary = false) {
     const isDone = task.status === 'done' || task.status === 'closed';
     const dueClass = task.due.startsWith('overdue') ? ' overdue' : '';
-    return `<article class="task-row${isDone ? ' is-done' : ''}" data-task-id="${task.id}">
+    return `<article class="task-row${isDone ? ' is-done' : ''}${primary ? ' task-row-primary' : ''}" data-task-id="${task.id}">
       <button class="status-dot ${task.status}" data-status-task="${task.id}" aria-label="${escapeHTML(statusLabel[task.status])}，点击切换状态" title="点击切换状态"><span class="status-dot-mark" aria-hidden="true"></span><span class="status-dot-label">${escapeHTML(statusLabel[task.status])}</span></button>
-      <div class="task-content"><div class="task-title">${escapeHTML(task.title)}</div><div class="task-meta"><span class="${dueClass.trim()}">${escapeHTML(task.dueLabel)}</span><span>${statusLabel[task.status]}</span><span>${task.muted ? '已静音' : '未静音'}</span><span class="${task.important ? 'important' : ''}">${task.important ? '重要' : '普通'}</span><span>来源：${escapeHTML(task.source)}</span></div></div>
+      <div class="task-content"><div class="task-title">${escapeHTML(task.title)}</div><div class="task-meta"><div class="task-meta-line"><span class="${dueClass.trim()}">${escapeHTML(task.dueLabel)}</span><span>${task.muted ? '已静音' : '未静音'}</span></div><div class="task-meta-line"><span class="${task.important ? 'important' : ''}">${task.important ? '重要' : '普通'}</span><span>来源：${escapeHTML(task.source)}</span></div></div></div>
       <div class="task-actions"><button class="complete-btn" data-complete-task="${task.id}" ${isDone ? 'disabled' : ''}>${isDone ? '完成' : '完成'}</button></div>
     </article>`;
   }
 
   function renderToday() {
-    const actionable = state.tasks.filter(task => (task.due === 'today' || task.due.startsWith('overdue')) && task.status !== 'closed');
+    const actionable = sortTasks(state.tasks.filter(task => (task.due === 'today' || task.due.startsWith('overdue')) && task.status !== 'closed'));
+    const primary = actionable[0];
+    const secondary = actionable.slice(1);
     const todayNotice = todayCount() === 0 ? '<p class="notice">今天没有到期任务；当前列表只显示逾期或今天到期的任务。</p>' : '';
     const overdueNotice = overdueCount() === 0 ? '<p class="notice">当前没有逾期任务。</p>' : '<p class="notice">逾期任务会留在这里，直到状态改成已完成或已关闭。</p>';
-    return shell(`${pageHeader(todayLabel(), `今天有 ${todayCount()} 件到期任务。`, `其中 ${overdueCount()} 件逾期；列表按截止日和当前状态显示。`)}
+    return shell(`${pageHeader('today', `今天有 ${todayCount()} 件到期任务。`, `其中 ${overdueCount()} 件逾期；列表按截止日和当前状态显示。`, todayCount(), `${todayLabel()} · ${overdueCount()} 件已逾期`)}
       <div class="stat-strip"><strong><span class="dot"></span>今天 ${todayCount()} 件到期 / ${overdueCount()} 件逾期</strong><small>下拉刷新<br>数据量小，不自动加载更多</small></div>
-      <section><div class="section-head"><h2>任务</h2><small>共 ${actionable.length} 条</small></div><div class="list">${actionable.length ? actionable.map(taskRow).join('') : `<div class="empty-state"><strong>今天没有到期任务</strong>把下一件事写进底部输入框，日期可以留空。</div>`}</div></section>
+      <section><div class="section-head"><h2>任务</h2><small>共 ${actionable.length} 条</small></div>${primary ? `<div class="primary-card">${taskRow(primary, true)}</div>` : `<div class="empty-state"><strong>今天没有到期任务</strong>把下一件事写进底部输入框，日期可以留空。</div>`}${secondary.length ? `<div class="secondary-group"><div class="secondary-group-head"><span>其余 ${secondary.length} 条</span><button type="button" data-toggle-group="today-secondary">展开</button></div><div class="secondary-items" data-group-content="today-secondary">${secondary.map(taskRow).join('')}</div></div>` : ''}</section>
       ${todayNotice}${overdueNotice}`, true);
   }
 
-  function candidateCard(candidate) {
+  function candidateCard(candidate, primary = false) {
     const cardClass = candidate.relevant === false ? ' is-muted-card' : '';
     const footerStatus = candidate.converted ? '<span class="converted-badge">已转成任务</span>' : candidate.expired ? '<span class="expired-badge">已失效</span>' : '<span class="fresh-badge">仍有效</span>';
-    return `<article class="candidate-card${cardClass}" data-candidate-id="${candidate.id}">
+    return `<article class="candidate-card${cardClass}${primary ? ' candidate-card-primary' : ''}" data-candidate-id="${candidate.id}">
       <div class="candidate-topline"><strong>${escapeHTML(candidate.group)}</strong><span>${escapeHTML(candidate.time)}</span></div>
       <div class="trigger">触发：${escapeHTML(candidate.trigger)}</div>
       <p class="quote">${escapeHTML(candidate.quote)}</p>
@@ -124,13 +155,15 @@
     const candidates = [...state.candidates].sort((a, b) => (candidateTimeRank[b.time] || 0) - (candidateTimeRank[a.time] || 0));
     const importantTotal = state.summary?.importantCandidates ?? state.candidates.filter(item => item.important).length;
     const weeklyTotal = state.summary?.weeklyCandidates ?? state.candidates.length;
-    return shell(`${pageHeader('INBOX · THIS WEEK', '值得看，就留在这里。', '候选消息只做判断，不修改原始记录。')}
+    const primary = candidates[0];
+    const secondary = candidates.slice(1);
+    return shell(`${pageHeader('important', '值得看，就留在这里。', '候选消息只做判断，不修改原始记录。', weeklyTotal, `本周 · 已标重要 ${importantTotal}`)}
       <div class="stat-strip"><strong><span class="dot"></span>本周 ${weeklyTotal} 条，已标重要 ${importantTotal} 条</strong><small>按时间倒序<br>原话最多两行</small></div>
-      <section><div class="section-head"><h2>候选消息</h2><small>${unreadCount() ? `${unreadCount()} 条未读` : '已看完这一批'}</small></div><div class="list">${candidates.length ? candidates.map(candidateCard).join('') : `<div class="empty-state"><strong>这周没有候选消息</strong>这个列表会在有点名、订单、名单或截止命中时出现。</div>`}</div></section>`, false);
+      <section><div class="section-head"><h2>候选消息</h2><small>${unreadCount() ? `${unreadCount()} 条未读` : '已看完这一批'}</small></div>${primary ? `<div class="primary-card">${candidateCard(primary, true)}</div>` : `<div class="empty-state"><strong>这周没有候选消息</strong>这个列表会在有点名、订单、名单或截止命中时出现。</div>`}${secondary.length ? `<div class="secondary-group"><div class="secondary-group-head"><span>其余 ${secondary.length} 条</span><button type="button" data-toggle-group="candidate-secondary">展开</button></div><div class="secondary-items" data-group-content="candidate-secondary">${secondary.map(candidateCard).join('')}</div></div>` : ''}</section>`, false);
   }
 
   function renderFacets() {
-    return shell(`${pageHeader('FACETS · SIGNALS', '让群安静，也让命中可见。', '群只允许三态：未设置、只收集、可出声。点击一行设置。')}
+    return shell(`${pageHeader('facets', '让群安静，也让命中可见。', '群只允许三态：未设置、只收集、可出声。点击一行设置。', hitGroupCount(), `共 ${state.groups.length} 个群`)}
       <section><div class="section-head"><h2>群提醒</h2><small>点击进入三态设置</small></div><div class="group-list">${state.groups.map(group => `<button class="group-row" data-group-id="${group.id}"><div class="group-row-main"><span class="group-name">${escapeHTML(group.name)}</span><span class="group-hit">${group.hits} 次命中</span></div><div class="group-row-sub"><span>${group.lastHit ? `最近：${escapeHTML(group.lastHit)}` : '这个群没有需要提醒的消息'}</span><span class="policy-pill ${group.policy}">${policyLabel[group.policy]}</span></div></button>`).join('')}</div></section>
       <section><div class="section-head"><h2>分面计数</h2><small>只显示数量，点进去看条目</small></div><div class="facet-list">${state.facetCounts.map(item => `<button class="facet-row" data-facet-id="${item.id}"><span class="facet-count">${item.count}</span><span class="facet-label">${escapeHTML(item.label)}</span><span class="facet-note">${escapeHTML(item.note)}</span></button>`).join('')}</div></section>
       <p class="notice">分面是查看入口，不会改变来源消息，也不会替你向群里发消息。</p>`, false);
@@ -138,13 +171,13 @@
 
   function renderSettings() {
     const s = state.settings;
-    return shell(`${pageHeader('SETTINGS · CONTROL', '把提醒调成你的节奏。', '这些设置只影响收集与提醒，不会改变原始消息。')}
+    return shell(`${pageHeader('settings', '把提醒调成你的节奏。', '这些设置只影响收集与提醒，不会改变原始消息。', s.quietStart, `到 ${s.quietEnd}`)}
       <div class="settings-list">
-        <form class="setting-card" id="settings-form"><div class="setting-heading"><strong>静默时段</strong><small>默认 23:00–08:00</small></div><div class="field-row"><label for="quiet-start">从</label><input id="quiet-start" type="time" name="quietStart" value="${escapeHTML(s.quietStart)}"><label for="quiet-end">到</label><input id="quiet-end" type="time" name="quietEnd" value="${escapeHTML(s.quietEnd)}"></div><div class="field-row field-row-spaced"><label for="retry-count">失败重试次数</label><input id="retry-count" class="retry-input" type="number" min="0" max="9" name="retryCount" value="${Number(s.retryCount)}"><button class="save-settings" type="submit">保存设置</button></div></form>
+        <form class="setting-card" id="settings-form"><div class="setting-heading"><strong>静默时段</strong><small>默认 23:00–08:00</small></div><div class="field-row"><label for="quiet-start">从</label><input id="quiet-start" type="time" name="quietStart" value="${escapeHTML(s.quietStart)}"><label for="quiet-end">到</label><input id="quiet-end" type="time" name="quietEnd" value="${escapeHTML(s.quietEnd)}"></div><div class="field-row field-row-spaced"><label for="retry-count">失败重试次数</label><input id="retry-count" class="retry-input" type="number" min="0" max="9" name="retryCount" value="${Number(s.retryCount)}"></div></form>
         <div class="setting-card session-card"><span class="session-mark"></span><div><div class="setting-heading"><strong>Access 会话</strong><small>由 Cloudflare Access 管理</small></div><p>${escapeHTML(s.accessHint)}</p></div></div>
         <div class="setting-card"><div class="setting-heading"><strong>导出日历</strong><small>只导出任务，不发送消息</small></div><button class="ics-btn" data-export-ics>导出本周任务 .ICS</button></div>
-        <div class="setting-card"><div class="setting-heading"><strong>本周不用提醒的群</strong><small>仅静默提醒，不删除命中</small></div><div class="quiet-group-list">${state.groups.map(group => `<label class="quiet-group"><input type="checkbox" data-quiet-group="${escapeHTML(group.name)}" ${s.quietGroups.includes(group.name) ? 'checked' : ''}>${escapeHTML(group.name)}</label>`).join('')}</div><button class="save-settings" type="button" data-save-quiet-groups>保存群设置</button></div>
-      </div>`, false);
+        <div class="setting-card"><div class="setting-heading"><strong>本周不用提醒的群</strong><small>仅静默提醒，不删除命中</small></div><div class="quiet-group-list">${state.groups.map(group => `<label class="quiet-group"><input type="checkbox" data-quiet-group="${escapeHTML(group.name)}" ${s.quietGroups.includes(group.name) ? 'checked' : ''}>${escapeHTML(group.name)}</label>`).join('')}</div></div>
+      </div><div class="settings-save-bar${settingsDraftDirty ? ' is-visible' : ''}" data-settings-save-bar><span>有未保存的设置</span><button type="button" data-save-settings>保存设置</button></div>`, false);
   }
 
   function render() {
@@ -189,6 +222,41 @@
   }
 
   document.addEventListener('click', event => {
+    const openAI = event.target.closest('[data-open-ai]');
+    if (openAI) return openAIPanel();
+
+    const closeAI = event.target.closest('[data-close-ai]');
+    if (closeAI && (event.target === closeAI || event.target.closest('.ai-close'))) {
+      $('#sheet-root').innerHTML = '';
+      return;
+    }
+
+    const aiQuestion = event.target.closest('[data-ai-question]');
+    if (aiQuestion) {
+      const answer = $('[data-ai-answer]');
+      if (answer) answer.innerHTML = aiAnswerMarkup(aiQuestion.dataset.aiQuestion);
+      return;
+    }
+
+    const toggleGroup = event.target.closest('[data-toggle-group]');
+    if (toggleGroup) {
+      const content = document.querySelector(`[data-group-content="${toggleGroup.dataset.toggleGroup}"]`);
+      if (content) {
+        const isOpen = content.classList.toggle('is-open');
+        toggleGroup.textContent = isOpen ? '收起' : '展开';
+      }
+      return;
+    }
+
+    const saveSettings = event.target.closest('[data-save-settings]');
+    if (saveSettings) {
+      const form = $('#settings-form');
+      const data = Object.fromEntries(new FormData(form).entries());
+      data.retryCount = Number(data.retryCount || 0);
+      data.quietGroups = [...document.querySelectorAll('[data-quiet-group]:checked')].map(input => input.dataset.quietGroup);
+      return write(saveSettings, () => request('/api/settings', { method: 'PATCH', body: JSON.stringify(data) }), result => { Object.assign(state.settings, result); settingsDraftDirty = false; });
+    }
+
     const navButton = event.target.closest('[data-nav]');
     if (navButton) return navigate(navButton.dataset.nav);
 
@@ -268,6 +336,12 @@
   });
 
   document.addEventListener('change', event => {
+    if (event.target.closest('#settings-form') || event.target.closest('[data-quiet-group]')) {
+      settingsDraftDirty = true;
+      const bar = $('[data-settings-save-bar]');
+      if (bar) bar.classList.add('is-visible');
+    }
+
     const policy = event.target.closest('[data-policy-group]');
     if (policy) {
       const group = state.groups.find(item => item.id === policy.dataset.policyGroup);
@@ -276,6 +350,17 @@
   });
 
   document.addEventListener('submit', event => {
+    const aiForm = event.target.closest('[data-ai-form]');
+    if (aiForm) {
+      event.preventDefault();
+      const input = aiForm.querySelector('input[name="question"]');
+      const question = input.value.trim() || '今天先做什么';
+      const answer = $('[data-ai-answer]');
+      if (answer) answer.innerHTML = aiAnswerMarkup(question);
+      input.value = '';
+      return;
+    }
+
     const quickAdd = event.target.closest('#quick-add-form');
     if (quickAdd) {
       event.preventDefault();
@@ -291,8 +376,10 @@
       event.preventDefault();
       const data = Object.fromEntries(new FormData(settingsForm).entries());
       data.retryCount = Number(data.retryCount || 0);
-      const submit = settingsForm.querySelector('button[type="submit"]');
-      return write(submit, () => request('/api/settings', { method: 'PATCH', body: JSON.stringify(data) }), result => { Object.assign(state.settings, result); });
+      settingsDraftDirty = true;
+      const saveButton = $('[data-save-settings]');
+      if (saveButton) saveButton.click();
+      return;
     }
   });
 
@@ -328,4 +415,5 @@
   }, { passive: true });
 
   render();
+  if (window.location.hash === '#ai') openAIPanel();
 })();
