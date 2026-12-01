@@ -1,0 +1,317 @@
+(() => {
+  const state = window.__INITIAL_STATE__ || { tasks: [], candidates: [], groups: [], facetCounts: [], settings: {} };
+  let currentPath = window.location.pathname;
+  let toastTimer;
+  let longPressTimer;
+  let longPressTriggered = false;
+
+  const statusLabel = { todo: '待处理', in_progress: '处理中', done: '已完成', closed: '已关闭' };
+  const policyLabel = { unset: '未设置', collect: '只收集', speak: '可出声' };
+  const candidateTimeRank = { '今天 16:42': 4, '今天 11:08': 3, '昨天 19:26': 2, '周一 09:18': 1 };
+  const navItems = [
+    { path: '/', label: '今日', glyph: '01' },
+    { path: '/important', label: '重要', glyph: '02' },
+    { path: '/facets', label: '分面', glyph: '03' },
+    { path: '/settings', label: '设置', glyph: '04' }
+  ];
+
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const escapeHTML = (value = '') => String(value).replace(/[&<>'"]/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[char]));
+  const dateToDue = value => {
+    if (!value) return { due: 'today', dueLabel: '今天' };
+    if (value === '2026-12-01') return { due: 'today', dueLabel: '今天' };
+    if (value === '2026-12-02') return { due: 'tomorrow', dueLabel: '明天' };
+    return { due: value, dueLabel: value.replace(/^(\d{4})-(\d{2})-(\d{2})$/, '$2 月 $3 日') };
+  };
+  const showToast = (message, error = false) => {
+    const toast = $('#toast');
+    toast.innerHTML = `<div class="toast-message${error ? ' error' : ''}">${escapeHTML(message)}</div>`;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toast.innerHTML = ''; }, 2800);
+  };
+  const unreadCount = () => state.candidates.filter(item => item.unread).length;
+  const todayCount = () => state.tasks.filter(task => task.due === 'today' && task.status !== 'done' && task.status !== 'closed').length;
+  const overdueCount = () => state.tasks.filter(task => task.due.startsWith('overdue') && task.status !== 'done' && task.status !== 'closed').length;
+
+  async function request(url, options = {}) {
+    const response = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...options });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(body.error || '网络错误');
+    return body;
+  }
+
+  async function write(button, requestFactory, onSuccess) {
+    if (!button || button.disabled) return;
+    button.disabled = true;
+    button.classList.add('is-pending');
+    try {
+      const data = await requestFactory();
+      onSuccess(data);
+      showToast('已保存');
+      render();
+    } catch (error) {
+      button.disabled = false;
+      button.classList.remove('is-pending');
+      showToast('没保存，重试', true);
+    }
+  }
+
+  function nav() {
+    return `<nav class="bottom-nav" aria-label="主导航"><div class="bottom-nav-inner">${navItems.map(item => `
+      <button class="nav-item${currentPath === item.path ? ' active' : ''}" data-nav="${item.path}" aria-current="${currentPath === item.path ? 'page' : 'false'}">
+        <span class="nav-glyph">${item.glyph}</span><span>${item.label}</span>${item.path === '/important' && unreadCount() ? `<span class="nav-badge">${unreadCount()}</span>` : ''}
+      </button>`).join('')}</div></nav>`;
+  }
+
+  function shell(content, quickAdd = false) {
+    return `<div class="app-shell"><main class="page">${content}</main>${quickAdd ? quickAddForm() : ''}${nav()}</div>`;
+  }
+
+  function quickAddForm() {
+    return `<form class="quick-add" id="quick-add-form"><input name="title" autocomplete="off" maxlength="80" placeholder="+ 新任务" aria-label="新任务标题"><input class="quick-date" type="date" name="dueDate" aria-label="截止日，可留空"><button type="submit">添加</button></form>`;
+  }
+
+  function pageHeader(eyebrow, title, lede = '') {
+    return `<header class="page-header"><div><p class="eyebrow">${eyebrow}</p><h1>${title}</h1>${lede ? `<p class="page-lede">${lede}</p>` : ''}</div><div class="logo-lockup">FORTUNA<span>ROSS SELF</span></div></header>`;
+  }
+
+  function taskRow(task) {
+    const isDone = task.status === 'done' || task.status === 'closed';
+    const dueClass = task.due.startsWith('overdue') ? ' overdue' : '';
+    return `<article class="task-row${isDone ? ' is-done' : ''}" data-task-id="${task.id}">
+      <button class="status-dot ${task.status}" data-status-task="${task.id}" aria-label="${escapeHTML(statusLabel[task.status])}，点击切换状态" title="点击切换状态"></button>
+      <div class="task-content"><div class="task-title">${escapeHTML(task.title)}</div><div class="task-meta"><span class="${dueClass.trim()}">${escapeHTML(task.dueLabel)}</span><span>${statusLabel[task.status]}</span><span>${task.muted ? '已静音' : '未静音'}</span><span class="${task.important ? 'important' : ''}">${task.important ? '重要' : '普通'}</span><span>来源：${escapeHTML(task.source)}</span></div></div>
+      <div class="task-actions"><button class="complete-btn" data-complete-task="${task.id}" ${isDone ? 'disabled' : ''}>${isDone ? '完成' : '完成'}</button></div>
+    </article>`;
+  }
+
+  function renderToday() {
+    const actionable = state.tasks.filter(task => (task.due === 'today' || task.due.startsWith('overdue')) && task.status !== 'closed');
+    const todayNotice = todayCount() === 0 ? '<p class="notice">今天没有到期任务，先处理逾期或从底部添加一件事。</p>' : '';
+    const overdueNotice = overdueCount() === 0 ? '<p class="notice">没有逾期任务，今天的节奏还在掌控中。</p>' : '<p class="notice">逾期任务会留在这里，直到你把状态改成已完成或已关闭。</p>';
+    return shell(`${pageHeader('TUESDAY · 12月 1日', '今天先把重要的事收口。', '先看截止，再处理那些值得你亲自确认的消息。')}
+      <div class="stat-strip"><strong><span class="dot"></span>今天 ${todayCount()} 件到期 / ${overdueCount()} 件逾期</strong><small>下拉刷新<br>数据量小，不自动加载更多</small></div>
+      <section><div class="section-head"><h2>任务</h2><small>共 ${actionable.length} 条</small></div><div class="list">${actionable.length ? actionable.map(taskRow).join('') : `<div class="empty-state"><strong>今天没有到期任务</strong>把下一件事写进底部输入框，日期可以留空。</div>`}</div></section>
+      ${todayNotice}${overdueNotice}`, true);
+  }
+
+  function candidateCard(candidate) {
+    const cardClass = candidate.relevant === false ? ' is-muted-card' : '';
+    const footerStatus = candidate.converted ? '<span class="converted-badge">已转成任务</span>' : candidate.expired ? '<span class="expired-badge">已失效</span>' : '<span class="fresh-badge">仍有效</span>';
+    return `<article class="candidate-card${cardClass}" data-candidate-id="${candidate.id}">
+      <div class="candidate-topline"><strong>${escapeHTML(candidate.group)}</strong><span>${escapeHTML(candidate.time)}</span></div>
+      <div class="trigger">触发：${escapeHTML(candidate.trigger)}</div>
+      <p class="quote">${escapeHTML(candidate.quote)}</p>
+      <div class="candidate-foot">${footerStatus}<div class="candidate-actions"><button class="chip-btn${candidate.important ? ' primary' : ''}" data-candidate-action="important" data-candidate-id="${candidate.id}" ${candidate.important ? 'disabled' : ''}>重要</button><button class="chip-btn" data-candidate-action="irrelevant" data-candidate-id="${candidate.id}" ${candidate.relevant === false ? 'disabled' : ''}>无关</button><button class="chip-btn" data-candidate-action="convert_task" data-candidate-id="${candidate.id}" ${candidate.converted ? 'disabled' : ''}>转任务</button></div></div>
+    </article>`;
+  }
+
+  function renderImportant() {
+    const candidates = [...state.candidates].sort((a, b) => (candidateTimeRank[b.time] || 0) - (candidateTimeRank[a.time] || 0));
+    const importantTotal = state.summary?.importantCandidates ?? state.candidates.filter(item => item.important).length;
+    const weeklyTotal = state.summary?.weeklyCandidates ?? state.candidates.length;
+    return shell(`${pageHeader('INBOX · THIS WEEK', '值得看，就留在这里。', '候选消息只做判断，不修改原始记录。')}
+      <div class="stat-strip"><strong><span class="dot"></span>本周 ${weeklyTotal} 条，已标重要 ${importantTotal} 条</strong><small>按时间倒序<br>原话最多两行</small></div>
+      <section><div class="section-head"><h2>候选消息</h2><small>${unreadCount() ? `${unreadCount()} 条未读` : '已看完这一批'}</small></div><div class="list">${candidates.length ? candidates.map(candidateCard).join('') : `<div class="empty-state"><strong>这周没有候选消息</strong>这个列表会在有点名、订单、名单或截止命中时出现。</div>`}</div></section>`, false);
+  }
+
+  function renderFacets() {
+    return shell(`${pageHeader('FACETS · SIGNALS', '让群安静，也让命中可见。', '群只允许三态：未设置、只收集、可出声。点击一行设置。')}
+      <section><div class="section-head"><h2>群提醒</h2><small>点击进入三态设置</small></div><div class="group-list">${state.groups.map(group => `<button class="group-row" data-group-id="${group.id}"><div class="group-row-main"><span class="group-name">${escapeHTML(group.name)}</span><span class="group-hit">${group.hits} 次命中</span></div><div class="group-row-sub"><span>${group.lastHit ? `最近：${escapeHTML(group.lastHit)}` : '这个群没有需要提醒的消息'}</span><span class="policy-pill ${group.policy}">${policyLabel[group.policy]}</span></div></button>`).join('')}</div></section>
+      <section><div class="section-head"><h2>分面计数</h2><small>只显示数量，点进去看条目</small></div><div class="facet-list">${state.facetCounts.map(item => `<button class="facet-row" data-facet-id="${item.id}"><span class="facet-count">${item.count}</span><span class="facet-label">${escapeHTML(item.label)}</span><span class="facet-note">${escapeHTML(item.note)}</span></button>`).join('')}</div></section>
+      <p class="notice">分面是查看入口，不会改变来源消息，也不会替你向群里发消息。</p>`, false);
+  }
+
+  function renderSettings() {
+    const s = state.settings;
+    return shell(`${pageHeader('SETTINGS · CONTROL', '把提醒调成你的节奏。', '这些设置只影响收集与提醒，不会改变原始消息。')}
+      <div class="settings-list">
+        <form class="setting-card" id="settings-form"><div class="setting-heading"><strong>静默时段</strong><small>默认 23:00–08:00</small></div><div class="field-row"><label for="quiet-start">从</label><input id="quiet-start" type="time" name="quietStart" value="${escapeHTML(s.quietStart)}"><label for="quiet-end">到</label><input id="quiet-end" type="time" name="quietEnd" value="${escapeHTML(s.quietEnd)}"></div><div class="field-row" style="margin-top:9px"><label for="retry-count">失败重试次数</label><input id="retry-count" class="retry-input" type="number" min="0" max="9" name="retryCount" value="${Number(s.retryCount)}"><button class="save-settings" type="submit">保存设置</button></div></form>
+        <div class="setting-card session-card"><span class="session-mark"></span><div><div class="setting-heading"><strong>Access 会话</strong><small>由 Cloudflare Access 管理</small></div><p>${escapeHTML(s.accessHint)}</p></div></div>
+        <div class="setting-card"><div class="setting-heading"><strong>导出日历</strong><small>只导出任务，不发送消息</small></div><button class="ics-btn" data-export-ics>导出本周任务 .ICS</button></div>
+        <div class="setting-card"><div class="setting-heading"><strong>本周不用提醒的群</strong><small>仅静默提醒，不删除命中</small></div><div class="quiet-group-list">${state.groups.map(group => `<label class="quiet-group"><input type="checkbox" data-quiet-group="${escapeHTML(group.name)}" ${s.quietGroups.includes(group.name) ? 'checked' : ''}>${escapeHTML(group.name)}</label>`).join('')}</div><button class="save-settings" type="button" data-save-quiet-groups>保存群设置</button></div>
+      </div>`, false);
+  }
+
+  function render() {
+    if (!['/', '/important', '/facets', '/settings'].includes(currentPath)) currentPath = '/';
+    const app = $('#app');
+    app.innerHTML = currentPath === '/' ? renderToday() : currentPath === '/important' ? renderImportant() : currentPath === '/facets' ? renderFacets() : renderSettings();
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  }
+
+  function navigate(path) {
+    if (path === currentPath) return;
+    history.pushState({}, '', path);
+    currentPath = path;
+    render();
+  }
+
+  function openSheet(content) {
+    $('#sheet-root').innerHTML = `<div class="sheet-backdrop" data-close-sheet><section class="sheet" role="dialog" aria-modal="true">${content}</section></div>`;
+  }
+
+  function openPolicySheet(group) {
+    openSheet(`<div class="sheet-handle"></div><h2>${escapeHTML(group.name)}</h2><p>只保留三个单选状态。当前命中：${escapeHTML(group.lastHit || '这个群没有需要提醒的消息')}</p><div>${Object.entries(policyLabel).map(([value, label]) => `<label class="sheet-option"><input type="radio" name="group-policy" value="${value}" ${group.policy === value ? 'checked' : ''} data-policy-group="${group.id}"><span>${label}</span></label>`).join('')}</div><button class="sheet-close" data-close-sheet>关闭</button>`);
+  }
+
+  function openTaskSheet(task) {
+    openSheet(`<div class="sheet-handle"></div><h2>处理这件事</h2><p>${escapeHTML(task.title)} · 当前：${statusLabel[task.status]}</p><button class="sheet-option" data-sheet-mute="${task.id}"><span>${task.muted ? '取消静音' : '静音这个任务'}</span></button><button class="sheet-option" data-sheet-reschedule="${task.id}"><span>改期到明天</span></button><button class="sheet-close" data-close-sheet>取消</button>`);
+  }
+
+  function openFacetSheet(facet) {
+    const examples = {
+      daily: ['洗衣取件 · 今天 19:00', '预约牙医 · 周四'],
+      interest: ['周末展览 · 本周六', '待读文章 2 篇'],
+      work: ['确认供应商合同 · 今天 18:00', '本周名单 · 今天 20:00', '上海展会订单 · 逾期 2 天'],
+      trying: ['新群提醒策略 · 观察中', '午后专注时段 · 观察中']
+    };
+    openSheet(`<div class="sheet-handle"></div><h2>${escapeHTML(facet.label)}</h2><p>${escapeHTML(facet.note)} · ${facet.count} 条条目</p><div>${(examples[facet.id] || []).map(item => `<div class="sheet-option"><span>${escapeHTML(item)}</span></div>`).join('')}</div><button class="sheet-close" data-close-sheet>关闭</button>`);
+  }
+
+  function updateTaskLocal(data) {
+    const index = state.tasks.findIndex(task => task.id === data.id);
+    if (index > -1) state.tasks[index] = data;
+  }
+
+  document.addEventListener('click', event => {
+    const navButton = event.target.closest('[data-nav]');
+    if (navButton) return navigate(navButton.dataset.nav);
+
+    const groupRow = event.target.closest('[data-group-id]');
+    if (groupRow) {
+      const group = state.groups.find(item => item.id === groupRow.dataset.groupId);
+      if (group) openPolicySheet(group);
+      return;
+    }
+
+    const statusButton = event.target.closest('[data-status-task]');
+    if (statusButton) {
+      const task = state.tasks.find(item => item.id === statusButton.dataset.statusTask);
+      if (!task) return;
+      const order = ['todo', 'in_progress', 'done', 'closed'];
+      const nextStatus = order[(order.indexOf(task.status) + 1) % order.length];
+      return write(statusButton, () => request(`/api/tasks/${task.id}/status`, { method: 'PATCH', body: JSON.stringify({ status: nextStatus }) }), updateTaskLocal);
+    }
+
+    const completeButton = event.target.closest('[data-complete-task]');
+    if (completeButton) {
+      if (longPressTriggered) { longPressTriggered = false; return; }
+      const task = state.tasks.find(item => item.id === completeButton.dataset.completeTask);
+      if (!task) return;
+      return write(completeButton, () => request(`/api/tasks/${task.id}/status`, { method: 'PATCH', body: JSON.stringify({ status: 'done' }) }), updateTaskLocal);
+    }
+
+    const candidateButton = event.target.closest('[data-candidate-action]');
+    if (candidateButton) {
+      const candidate = state.candidates.find(item => item.id === candidateButton.dataset.candidateId);
+      if (!candidate) return;
+      const action = candidateButton.dataset.candidateAction;
+      const wasImportant = candidate.important;
+      return write(candidateButton, () => request(`/api/candidates/${candidate.id}/action`, { method: 'POST', body: JSON.stringify({ action }) }), data => {
+        Object.assign(candidate, data);
+        if (action === 'important' && !wasImportant) state.summary.importantCandidates += 1;
+        if (action === 'irrelevant' && wasImportant) state.summary.importantCandidates = Math.max(0, state.summary.importantCandidates - 1);
+        if (action === 'convert_task') state.tasks.unshift({ id: `local-${Date.now()}`, title: candidate.quote.replace(/[“”]/g, '').slice(0, 36), due: 'today', dueLabel: '今天', status: 'todo', muted: false, important: true, source: '系统推出的' });
+      });
+    }
+
+    const close = event.target.closest('[data-close-sheet]');
+    if (close && (event.target === close || event.target.closest('.sheet-close'))) $('#sheet-root').innerHTML = '';
+
+    const mute = event.target.closest('[data-sheet-mute]');
+    if (mute) {
+      const task = state.tasks.find(item => item.id === mute.dataset.sheetMute);
+      if (!task) return;
+      return write(mute, () => request(`/api/tasks/${task.id}/mute`, { method: 'PATCH', body: JSON.stringify({ muted: !task.muted }) }), data => { updateTaskLocal(data); $('#sheet-root').innerHTML = ''; });
+    }
+
+    const reschedule = event.target.closest('[data-sheet-reschedule]');
+    if (reschedule) {
+      const task = state.tasks.find(item => item.id === reschedule.dataset.sheetReschedule);
+      if (!task) return;
+      return write(reschedule, () => request(`/api/tasks/${task.id}/due`, { method: 'PATCH', body: JSON.stringify({ due: 'tomorrow', dueLabel: '明天' }) }), data => { updateTaskLocal(data); $('#sheet-root').innerHTML = ''; });
+    }
+
+    const facet = event.target.closest('[data-facet-id]');
+    if (facet) {
+      const item = state.facetCounts.find(entry => entry.id === facet.dataset.facetId);
+      if (item) openFacetSheet(item);
+    }
+
+    const saveQuietGroups = event.target.closest('[data-save-quiet-groups]');
+    if (saveQuietGroups) {
+      const quietGroups = [...document.querySelectorAll('[data-quiet-group]:checked')].map(input => input.dataset.quietGroup);
+      return write(saveQuietGroups, () => request('/api/settings', { method: 'PATCH', body: JSON.stringify({ quietGroups }) }), result => { Object.assign(state.settings, result); });
+    }
+
+    if (event.target.closest('[data-export-ics]')) {
+      const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Fortuna//Ross Self//CN'];
+      state.tasks.filter(task => task.status !== 'closed').forEach(task => lines.push('BEGIN:VEVENT', `UID:${task.id}@fortuna`, `SUMMARY:${task.title.replace(/[,;\\]/g, '')}`, 'DTSTART;VALUE=DATE:20261201', 'END:VEVENT'));
+      lines.push('END:VCALENDAR');
+      const link = document.createElement('a'); link.href = URL.createObjectURL(new Blob([lines.join('\\r\\n')], { type: 'text/calendar' })); link.download = 'fortuna-this-week.ics'; link.click(); URL.revokeObjectURL(link.href); showToast('日历文件已导出');
+    }
+  });
+
+  document.addEventListener('change', event => {
+    const policy = event.target.closest('[data-policy-group]');
+    if (policy) {
+      const group = state.groups.find(item => item.id === policy.dataset.policyGroup);
+      return write(policy, () => request(`/api/groups/${group.id}/policy`, { method: 'PATCH', body: JSON.stringify({ policy: policy.value }) }), data => { Object.assign(group, data); openPolicySheet(group); });
+    }
+  });
+
+  document.addEventListener('submit', event => {
+    const quickAdd = event.target.closest('#quick-add-form');
+    if (quickAdd) {
+      event.preventDefault();
+      const input = quickAdd.querySelector('input[name="title"]');
+      const title = input.value.trim();
+      if (!title) return showToast('先写一句任务标题', true);
+      const due = dateToDue(quickAdd.querySelector('input[name="dueDate"]').value);
+      const submit = quickAdd.querySelector('button');
+      return write(submit, () => request('/api/tasks', { method: 'POST', body: JSON.stringify({ title, ...due }) }), data => { state.tasks.unshift(data); });
+    }
+    const settingsForm = event.target.closest('#settings-form');
+    if (settingsForm) {
+      event.preventDefault();
+      const data = Object.fromEntries(new FormData(settingsForm).entries());
+      data.retryCount = Number(data.retryCount || 0);
+      const submit = settingsForm.querySelector('button[type="submit"]');
+      return write(submit, () => request('/api/settings', { method: 'PATCH', body: JSON.stringify(data) }), result => { Object.assign(state.settings, result); });
+    }
+  });
+
+  document.addEventListener('pointerdown', event => {
+    const complete = event.target.closest('[data-complete-task]');
+    if (!complete || complete.disabled) return;
+    longPressTriggered = false;
+    longPressTimer = setTimeout(() => {
+      longPressTriggered = true;
+      const task = state.tasks.find(item => item.id === complete.dataset.completeTask);
+      if (task) openTaskSheet(task);
+    }, 550);
+  });
+  document.addEventListener('pointerup', () => clearTimeout(longPressTimer));
+  document.addEventListener('pointercancel', () => clearTimeout(longPressTimer));
+  document.addEventListener('pointermove', () => clearTimeout(longPressTimer), { passive: true });
+  document.addEventListener('touchstart', () => {}, { passive: true });
+  window.addEventListener('popstate', () => { currentPath = window.location.pathname; render(); });
+  window.addEventListener('keydown', event => { if (event.key === 'Escape') $('#sheet-root').innerHTML = ''; });
+  window.addEventListener('online', () => showToast('网络已恢复'));
+  window.addEventListener('offline', () => showToast('当前离线，写操作不会假装成功', true));
+  let pullStartY = 0;
+  window.addEventListener('touchstart', event => { if (window.scrollY === 0) pullStartY = event.touches[0].clientY; }, { passive: true });
+  window.addEventListener('touchend', async event => {
+    if (!pullStartY || event.changedTouches[0].clientY - pullStartY < 70) return;
+    pullStartY = 0;
+    try {
+      const fresh = await request('/api/bootstrap');
+      Object.assign(state, fresh);
+      render();
+      showToast('已刷新');
+    } catch (error) { showToast('没刷新，重试', true); }
+  }, { passive: true });
+
+  render();
+})();

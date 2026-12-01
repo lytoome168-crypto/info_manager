@@ -1,0 +1,9 @@
+{
+  "name": "fortuna-ross-self",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Fortuna Ross Self mobile-first task and candidate inbox",
+  "scripts": {
+    "start": "node server.js"
+  }
+}
