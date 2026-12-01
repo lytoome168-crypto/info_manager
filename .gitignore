@@ -17,3 +17,6 @@ token.txt
 __pycache__/
 *.pyc
 .venv/
+
+# 运行时产物：写闸文件（内容随运行变化，不该被版本控制）
+*.lock
