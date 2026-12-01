@@ -6,6 +6,12 @@ import os
 import pathlib
 import sqlite3
 import sys
+for _s in (sys.stdout, sys.stderr):
+    getattr(_s, "reconfigure", lambda **k: None)(encoding="utf-8", errors="replace")
+__import__("os").environ.setdefault("PYTHONIOENCODING", "utf-8")
+__import__("os").environ.setdefault("PYTHONUTF8", "1")
+# 子进程（stub .cmd / daemon）也继承 UTF-8，否则 gbk 控制台下必然失败
+    # 中文 Windows 默认 gbk：单跑用例时也不能靠使用者设 PYTHONIOENCODING
 import tempfile
 
 ROOT = pathlib.Path(__file__).parent.parent

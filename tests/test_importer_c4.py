@@ -1,5 +1,11 @@
 """C4 两分支：有 sent_at / 无 sent_at，都必须"内容变了 -> 冲突表有记录 + 退码 3"。"""
 import sqlite3, pathlib, sys, json
+for _s in (sys.stdout, sys.stderr):
+    getattr(_s, "reconfigure", lambda **k: None)(encoding="utf-8", errors="replace")
+__import__("os").environ.setdefault("PYTHONIOENCODING", "utf-8")
+__import__("os").environ.setdefault("PYTHONUTF8", "1")
+# 子进程（stub .cmd / daemon）也继承 UTF-8，否则 gbk 控制台下必然失败
+    # 中文 Windows 默认 gbk：单跑用例时也不能靠使用者设 PYTHONIOENCODING
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 from importer import import_records, exit_code
 

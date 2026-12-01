@@ -1,6 +1,12 @@
 """模型 adapter 骨架：没有权重时必须显式失败，不许静默回退（否则是假绿）。"""
 import pathlib
 import sys
+for _s in (sys.stdout, sys.stderr):
+    getattr(_s, "reconfigure", lambda **k: None)(encoding="utf-8", errors="replace")
+__import__("os").environ.setdefault("PYTHONIOENCODING", "utf-8")
+__import__("os").environ.setdefault("PYTHONUTF8", "1")
+# 子进程（stub .cmd / daemon）也继承 UTF-8，否则 gbk 控制台下必然失败
+    # 中文 Windows 默认 gbk：单跑用例时也不能靠使用者设 PYTHONIOENCODING
 
 ROOT = pathlib.Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))

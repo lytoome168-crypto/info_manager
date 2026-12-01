@@ -1,4 +1,4 @@
-"""跑全部用例并**分别计数 pass/fail/skip**（Carter 2026-12-02 04:21）。
+r"""跑全部用例并**分别计数 pass/fail/skip**（Carter 2026-12-02 04:21）。
 
 为什么不用 `for f in tests/*.py` + `grep "FAILS 0"`：
 - grep 判文本，会把"skip 但退出 0"的用例当成红（今晚真实发生过）；
@@ -14,10 +14,20 @@
 只认行首 `^FAILS (\d+)$` 与 `^SKIPPED (\d+)`：`WARN ... FAIL ...` 这类正文不得被当成判定。
 末尾打印 `SUMMARY pass=P fail=F skip=S`，fail>0 时退出 1。
 """
+import os
 import pathlib
 import re
 import subprocess
 import sys
+
+# 中文 Windows 的默认控制台编码是 gbk：不设 PYTHONIOENCODING 时，
+# 打印中文输出会 UnicodeEncodeError 崩掉（Carter 2026-12-02 05:24 在干净 clone 上撞到）。
+# 入口自己把 stdout/stderr 切成 utf-8 + errors=replace——**不要求使用者先设环境变量**。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):     # 非 tty / 老版本 python
+        pass
 
 ROOT = pathlib.Path(__file__).parent
 
@@ -26,9 +36,12 @@ def main() -> int:
     files = sorted(p for p in ROOT.glob("*.py") if p.name != "run_all.py")
     passed = failed = skipped = 0
     failures = []
+    # 子进程也强制 UTF-8：中文 Windows 默认 cp936，用例里 print 中文/符号会 UnicodeEncodeError。
+    # 这一步在**代码里**做，不是让使用者去设环境变量（Carter 2026-12-02 05:24）。
+    child_env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
     for f in files:
         r = subprocess.run([sys.executable, str(f)], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace")
+                           encoding="utf-8", errors="replace", env=child_env)
         out = (r.stdout or "") + (r.stderr or "")
         m_skip = re.search(r"^SKIPPED (\d+)", out, re.M)
         m_fail = re.search(r"^FAILS (\d+)", out, re.M)

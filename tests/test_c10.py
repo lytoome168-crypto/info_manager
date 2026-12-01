@@ -1,4 +1,10 @@
 import sys, pathlib, tempfile, os, shutil
+for _s in (sys.stdout, sys.stderr):
+    getattr(_s, "reconfigure", lambda **k: None)(encoding="utf-8", errors="replace")
+__import__("os").environ.setdefault("PYTHONIOENCODING", "utf-8")
+__import__("os").environ.setdefault("PYTHONUTF8", "1")
+# 子进程（stub .cmd / daemon）也继承 UTF-8，否则 gbk 控制台下必然失败
+    # 中文 Windows 默认 gbk：单跑用例时也不能靠使用者设 PYTHONIOENCODING
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
 from derive_apply import apply, merge, render_md, export_atomic, invalidate_by_cites, assert_invariant, DeriveContractError, EXIT_EDIT_CONFLICT
 
