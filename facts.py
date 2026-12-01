@@ -100,10 +100,11 @@ def recall(con: sqlite3.Connection, subject: str, kind: str | None = None,
     if kind:
         sql += " and kind=?"
         args.append(kind)
+    cur = con.execute(sql, args)
+    cols = [c[0] for c in cur.description]          # 不依赖调用方是否设过 row_factory
     out = []
-    for row in con.execute(sql, args):
-        d = dict(zip([c[0] for c in con.execute(sql, args).description], row)) \
-            if False else dict(row)
+    for row in cur.fetchall():
+        d = dict(zip(cols, row))
         if not include_stale and is_stale(d, now):
             continue
         out.append(d)
@@ -113,8 +114,10 @@ def recall(con: sqlite3.Connection, subject: str, kind: str | None = None,
 def record_use(con: sqlite3.Connection, fact_id_: str, used_for: str, query: str | None = None,
                now: datetime.datetime | None = None) -> None:
     """每次用卡判定都留痕（将来训练语料 + 事后核"当时依据什么"）。"""
-    f = con.execute("select * from facts where fact_id=?", (fact_id_,)).fetchone()
-    stale = 1 if (f and is_stale(dict(f), now)) else 0
+    cur = con.execute("select * from facts where fact_id=?", (fact_id_,))
+    cols = [c[0] for c in cur.description]
+    row = cur.fetchone()
+    stale = 1 if (row and is_stale(dict(zip(cols, row)), now)) else 0
     con.execute("""insert into fact_uses(fact_id, used_at, used_for, query, was_stale)
                    values (?,?,?,?,?)""", (fact_id_, now_iso(now), used_for, query, stale))
     con.commit()

@@ -111,6 +111,19 @@ def main():
         blocked = True
     rc += ok("status 白名单生效（deleted 被拒）", blocked)
 
+    # 9) 公共函数不要求调用方先设 row_factory（Armand 2026-12-02 02:39）
+    plain = sqlite3.connect(":memory:")            # 故意不设 row_factory
+    plain.executescript((ROOT / "schema.sql").read_text(encoding="utf-8"))
+    pid = facts.add(plain, subject="owner", kind="identity", text="杭电学生",
+                    source_kind="owner_authored")
+    try:
+        got_plain = facts.recall(plain, "owner")
+        facts.record_use(plain, pid, "classify")
+        plain_ok = len(got_plain) == 1
+    except Exception as exc:                       # noqa: BLE001
+        got_plain, plain_ok = repr(exc), False
+    rc += ok(f"普通连接（未设 row_factory）也能 recall（{got_plain}）", plain_ok)
+
     print(f"FAILS {rc}")
     return rc
 
