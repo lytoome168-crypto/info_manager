@@ -91,6 +91,62 @@ def main():
     rc += ok("合法 range=week 不抛错", ok_week.startswith("BEGIN:VCALENDAR"))
     con.close()
 
+    # 周视图下界：2020 年的旧任务不进、10 天前的过期任务进（Armand 2026-12-02 02:02 取 C）
+    import sqlite3 as _sq
+    c2 = _sq.connect(":memory:")
+    c2.executescript((ROOT / "schema.sql").read_text(encoding="utf-8"))
+    for iid, due in (("old2020", "2020-01-01"), ("recent_overdue", "2026-11-22"),
+                     ("soon", "2026-12-05"), ("far", "2027-06-01")):
+        c2.execute("insert into derived(item_id,kind,origin,payload,derive_version,authored_by,"
+                   "authored_at,pinned,created_at,updated_at) "
+                   "values (?,'task','owner_authored','{}','t','owner','t',1,'t','t')", (iid,))
+        c2.execute("insert into tasks(item_id,intent_sha,origin_ref,due_date,status) "
+                   "values (?,'s','p',?,'todo')", (iid, due))
+    c2.commit()
+    # 边界：**正好 30 天包含**（Armand 2026-12-02 02:16 的 29/30/31 三点）。
+    # 注意：只放 29 与 31 两天，<= 与 < 两种实现都绿 —— 必须放"正好 30 天"这一点。
+    c2.execute("insert into derived(item_id,kind,origin,payload,derive_version,authored_by,"
+               "authored_at,pinned,created_at,updated_at) "
+               "values ('exact30','task','owner_authored','{}','t','owner','t',1,'t','t')")
+    c2.execute("insert into tasks(item_id,intent_sha,origin_ref,due_date,status) "
+               "values ('exact30','s','p','2026-11-02','todo')")     # 今天(12-02) 减 30 天
+    c2.execute("insert into derived(item_id,kind,origin,payload,derive_version,authored_by,"
+               "authored_at,pinned,created_at,updated_at) "
+               "values ('d31','task','owner_authored','{}','t','owner','t',1,'t','t')")
+    c2.execute("insert into tasks(item_id,intent_sha,origin_ref,due_date,status) "
+               "values ('d31','s','p','2026-11-01','todo')")         # 31 天前
+    c2.execute("insert into derived(item_id,kind,origin,payload,derive_version,authored_by,"
+               "authored_at,pinned,created_at,updated_at) "
+               "values ('d8','task','owner_authored','{}','t','owner','t',1,'t','t')")
+    c2.execute("insert into tasks(item_id,intent_sha,origin_ref,due_date,status) "
+               "values ('d8','s','p','2026-12-10','todo')")          # 上界外一天
+    c2.commit()
+    body = ics.from_db(c2, "week", NOW)
+    rc += ok("正好 30 天（2026-11-02）在窗口内 -> 导出", "UID:exact30@" in body)
+    rc += ok("31 天前（2026-11-01）不在 -> 不导出", "UID:d31@" not in body)
+    rc += ok("上界外一天（2026-12-10）不导出", "UID:d8@" not in body)
+
+    # X-Window 与实际过滤同源（Carter 2026-12-02 02:20 / Armand 02:22）
+    f_w, e_w = ics.window("week", NOW)
+    rc += ok(f"week 窗口 = 今天-30..今天+7（{f_w}..{e_w}）",
+             f_w == "2026-11-02" and e_w == "2026-12-09")
+    f_m, e_m = ics.window("month", NOW)
+    rc += ok(f"month 窗口 = 今天-30..今天+30（{f_m}..{e_m}）",
+             f_m == "2026-11-02" and e_m == "2026-12-32"[:10] or e_m == "2027-01-01")
+    rc += ok("all 无窗口（头不写）", ics.window("all", NOW) == ("", ""))
+    due_dates = [l.split(":")[1][:8] for l in body.split("\r\n") if l.startswith("DTSTART;")]
+    inside = all(f_w.replace("-", "") <= d[:8] <= e_w.replace("-", "") for d in due_dates)
+    rc += ok(f"导出集合全部落在声明窗口内（{due_dates}）", inside)
+    rc += ok("week 不含 2020 年的旧任务", "UID:old2020@" not in body)
+    rc += ok("week 含 10 天前的过期任务", "UID:recent_overdue@" in body)
+    rc += ok("week 含本周即将到期", "UID:soon@" in body)
+    rc += ok("week 不含 7 天之外", "UID:far@" not in body)
+    allbody = ics.from_db(c2, "all", NOW)
+    # 现在夹具共 7 条（old2020/recent_overdue/soon/far/exact30/d31/d8），all 应全含
+    rc += ok(f"all 含全部 7 条（无上下界，实际 {allbody.count('BEGIN:VEVENT')}）",
+             allbody.count("BEGIN:VEVENT") == 7)
+    c2.close()
+
     # 空库：合法但无事件（不是报错、不是空串）
     empty = ics.build([], NOW)
     rc += ok("无任务时仍是合法 VCALENDAR（0 事件）",

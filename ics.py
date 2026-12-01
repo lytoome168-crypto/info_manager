@@ -102,8 +102,27 @@ def build(rows: list[dict], now: datetime.datetime) -> str:
 
 
 def week_range(now: datetime.datetime, days: int = 7) -> tuple[datetime.date, datetime.date]:
-    today = now.date()
+    today = now.astimezone(TZ).date()
     return today, today + datetime.timedelta(days=days - 1)
+
+
+def window(range_: str, now: datetime.datetime) -> tuple[str, str]:
+    """导出的**唯一**窗口定义：`(floor, end)` 两个 ISO 日期。
+
+    响应头 `X-Window` 与实际过滤都从这里取——两边各自算一次就会"头写对了、过滤用了别的值"。
+    - week : 今天-30 .. 今天+7   （名字叫 week，实际是"本周 + 补看过去 30 天"）
+    - month: 今天-30 .. 今天+30
+    - all  : 无界（返回空字符串，头不写）
+    """
+    if range_ not in ("week", "month", "all"):
+        raise ValueError(f"bad_range:{range_}")
+    today = now.astimezone(TZ).date()
+    if range_ == "all":
+        return "", ""
+    days = 7 if range_ == "week" else 30
+    floor = (today - datetime.timedelta(days=LOOKBACK_DAYS)).isoformat()
+    end = (today + datetime.timedelta(days=days)).isoformat()
+    return floor, end
 
 
 LOOKBACK_DAYS = 30      # 周/月视图只回看 30 天：更早的逾期任务不进日历（Armand 2026-12-02 02:02 取 C）
@@ -111,22 +130,17 @@ LOOKBACK_DAYS = 30      # 周/月视图只回看 30 天：更早的逾期任务�
 
 def from_db(con: sqlite3.Connection, range_: str, now: datetime.datetime) -> str:
     """range_: 'week'（默认）/ 'month' / 'all'。"""
-    if range_ not in ("week", "month", "all"):
-        # 未知 range 必须报错；原来会"放宽成全部"，等于把错误请求变成更多数据
-        raise ValueError(f"bad_range:{range_}")
-    days = {"week": 7, "month": 30}.get(range_, 0)
+    floor_d, end_d = window(range_, now)
+    days = 0 if range_ == "all" else 1
     sql = ("select t.item_id, t.due_date, t.status, "
            "       coalesce(json_extract(d.payload, '$.title'), t.item_id) as title "
            "  from tasks t left join derived d on d.item_id = t.item_id "
            " where t.status in ('todo','in_progress') and t.due_date is not null")
     args: tuple = ()
     if days:
-        _start, end = week_range(now, days)
-        # 下界：只回看 LOOKBACK_DAYS（含过期未做的短期任务）；更早的不进日历，
-        # 否则一个 2020 年的旧任务会永远躺在每次导出里
-        floor = (now.astimezone(TZ).date() - datetime.timedelta(days=LOOKBACK_DAYS)).isoformat()
+        # 窗口只有一处定义（window()），响应头的 X-Window 也用它 —— 两边各自算会不一致
         sql += " and t.due_date between ? and ?"
-        args = (floor, end.isoformat())
+        args = (floor_d, end_d)
     sql += " order by t.due_date, t.item_id"
     rows = [dict(zip(("item_id", "due_date", "status", "title"), r))
             for r in con.execute(sql, args)]

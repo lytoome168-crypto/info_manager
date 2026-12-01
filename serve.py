@@ -86,16 +86,24 @@ def api_payload(path: str, query: dict | None = None) -> dict:
     if path == "/api/ics":
         import ics
         con = _connect()
+        rng = (query.get("range") or ["week"])[0]
         try:
-            body = ics.from_db(con, (query.get("range") or ["week"])[0], _now)
+            body = ics.from_db(con, rng, _now)
+            floor_d, end_d = ics.window(rng, _now)
         except ValueError as exc:
             con.close()
             return {"error": str(exc), "__status__": 400,
                     "allowed": ["week", "month", "all"]}
         finally:
             con.close()
+        hdrs = {}
+        if floor_d and end_d:
+            # 头与过滤同源（Carter 2026-12-02 02:20）：week 实际是"过去 30 天 + 未来 7 天"，
+            # 头里写明窗口，免得用户以为导出错了
+            hdrs["X-Window"] = f"{floor_d}..{end_d}"
         return {"__raw__": body, "__ctype__": "text/calendar; charset=utf-8",
-                "__disposition__": 'attachment; filename="profile-week.ics"'}
+                "__disposition__": f'attachment; filename="profile-{rng}.ics"',
+                "__headers__": hdrs}
     if path == "/api/candidates":
         import ask
         con = _connect()
@@ -183,6 +191,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header("Content-Type", payload["__ctype__"])
                 self.send_header("Content-Disposition", payload["__disposition__"])
+                for k, v in (payload.get("__headers__") or {}).items():
+                    self.send_header(k, v)
                 raw = payload["__raw__"].encode("utf-8")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
