@@ -9,6 +9,7 @@
 6 逗号/分号/反斜杠/换行转义；非法日期不导出（不猜）
 """
 import datetime
+import os
 import pathlib
 import sys
 
@@ -18,6 +19,10 @@ sys.path.insert(0, str(ROOT))
 import ics  # noqa: E402
 
 NOW = datetime.datetime(2026, 12, 2, 9, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
+
+
+def os_startswith(lines, prefix):
+    return bool(lines) and lines[0].startswith(prefix)
 
 
 def ok(label, cond):
@@ -63,6 +68,28 @@ def main():
     uid1 = [l for l in text.split("\r\n") if l.startswith("UID:pwa:abc123")][0]
     uid2 = [l for l in t2.split("\r\n") if l.startswith("UID:pwa:abc123")][0]
     rc += ok("同一任务两次导出 UID 相同", uid1 == uid2)
+
+    # DTSTAMP 必须是 UTC（Armand 2026-12-02 01:52）：09:00+08:00 -> 01:00Z
+    ts = [l for l in text.split("\r\n") if l.startswith("DTSTAMP:")]
+    rc += ok(f"DTSTAMP 用 UTC（{ts[0] if ts else '无'}）", os_startswith(ts, "DTSTAMP:20261202T010000Z"))
+    naive = ics.build([rows[0]], datetime.datetime(2026, 12, 2, 9, 0))
+    ts2 = [l for l in naive.split("\r\n") if l.startswith("DTSTAMP:")]
+    rc += ok(f"朴素时间按 +08:00 解释（{ts2[0] if ts2 else '无'}）",
+             os_startswith(ts2, "DTSTAMP:20261202T010000Z"))
+
+    # 未知 range 必须报错（不能放宽成全部）
+    import sqlite3
+    con = sqlite3.connect(":memory:")
+    con.executescript((ROOT / "schema.sql").read_text(encoding="utf-8"))
+    try:
+        ics.from_db(con, "garbage", NOW)
+        bad = None
+    except ValueError as e:
+        bad = str(e)
+    rc += ok(f"未知 range 抛 ValueError（{bad}）", bad is not None and bad.startswith("bad_range"))
+    ok_week = ics.from_db(con, "week", NOW)
+    rc += ok("合法 range=week 不抛错", ok_week.startswith("BEGIN:VCALENDAR"))
+    con.close()
 
     # 空库：合法但无事件（不是报错、不是空串）
     empty = ics.build([], NOW)
