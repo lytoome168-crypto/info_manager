@@ -22,7 +22,7 @@ INCLUDE_GLOBS = [
     "tests/*.py",        # 全部测试，不许漏
     "docs/*.md",
     "docs/*.sql",
-    "models/*.ref",      # 权重清单式冻结（权重本体不进清单，2GB 会让 sha256sum -c 每次多几秒）
+    # models/*.ref 不进清单：models/ 被 .gitignore 忽略，clone 后不存在，会把每条分支都判成 missing
 ]
 # 排除项：每条必须能说出"为什么不冻"
 EXCLUDES = {
