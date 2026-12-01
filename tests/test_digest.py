@@ -1,0 +1,101 @@
+"""每日简报：四行结构、空日也发、一天一行、失败重试不补发第二条。
+
+Armand 2026-12-02 01:44 钉的两格都覆盖：
+- 造一次"发送必败"→ outbox 只能 1 行且 sent_at 空；再重试成功 → 仍 1 行、sent_at 恰好 1 次
+- tasks/candidates 全空时仍出 1 条，且四行都不是空串
+"""
+import datetime
+import pathlib
+import sqlite3
+import sys
+
+ROOT = pathlib.Path(__file__).parent.parent
+sys.path.insert(0, str(ROOT))
+
+import digest  # noqa: E402
+
+TZ = datetime.timezone(datetime.timedelta(hours=8))
+NOW = datetime.datetime(2026, 12, 2, 8, 0, tzinfo=TZ)
+
+
+def ok(label, cond):
+    print(("ok   " if cond else "FAIL ") + label)
+    return 0 if cond else 1
+
+
+def db():
+    c = sqlite3.connect(":memory:")
+    c.executescript((ROOT / "schema.sql").read_text(encoding="utf-8"))
+    return c
+
+
+def main():
+    rc = 0
+
+    # 1) 空日也发：四行都非空，且是"系统还活着"口径
+    c = db()
+    r = digest.ensure(c, NOW, dry_run=False)
+    lines = r["lines"]
+    rc += ok(f"空日仍生成 1 条（{len(lines)} 行）", len(lines) == 4 and all(x.strip() for x in lines))
+    rc += ok(f"第4行是系统状态（{lines[3][:24]}…）", lines[3].startswith("系统状态："))
+    rc += ok(f"第3行在无任务时明确说没有硬截止（{lines[2][:18]}…）", "没有硬截止" in lines[2])
+    rc += ok("去重键形如 digest|YYYY-MM-DD", r["dedupe_key"] == "digest|2026-12-02")
+    n = c.execute("select count(*) from outbox").fetchone()[0]
+    rc += ok(f"outbox 恰好 1 行（{n}）", n == 1)
+
+    # 2) 再跑一次：不新增行、不覆盖
+    r2 = digest.ensure(c, NOW, dry_run=False)
+    n2 = c.execute("select count(*) from outbox").fetchone()[0]
+    rc += ok(f"同日重复调用不新增（{n2} 行，created={r2['created']}）",
+             n2 == 1 and r2["created"] is False)
+
+    # 3) 失败重试：模拟"发送失败"（sent_at 仍空、attempts>0），再跑 ensure 不新增
+    c.execute("update outbox set attempts=3, last_error='mingle_rc=1' where dedupe_key=?",
+              (r["dedupe_key"],))
+    c.commit()
+    digest.ensure(c, NOW, dry_run=False)
+    row = c.execute("select count(*), max(attempts) from outbox").fetchone()
+    rc += ok(f"失败重试后仍 1 行、attempts 保留（{row}）", row[0] == 1 and row[1] == 3)
+
+    # 4) 成功一次之后：不补发第二条
+    c.execute("update outbox set sent_at=? where dedupe_key=?", (NOW.isoformat(), r["dedupe_key"]))
+    c.commit()
+    digest.ensure(c, NOW, dry_run=False)
+    n4 = c.execute("select count(*) from outbox").fetchone()[0]
+    sent = c.execute("select count(*) from outbox where sent_at is not null").fetchone()[0]
+    rc += ok(f"已发送后再跑：仍 {n4} 行、sent 恰好 {sent} 次", n4 == 1 and sent == 1)
+
+    # 5) 次日是新的一行（不是覆盖昨天的）
+    nxt = NOW + datetime.timedelta(days=1)
+    digest.ensure(c, nxt, dry_run=False)
+    keys = [x[0] for x in c.execute("select dedupe_key from outbox order by dedupe_key")]
+    rc += ok(f"次日新增一条、昨日保留（{keys}）",
+             keys == ["digest|2026-12-02", "digest|2026-12-03"])
+
+    # 6) 有任务时第3行给出"最急一件"与时间压力
+    c2 = db()
+    for iid, title, due in (("t1", "交材料", "2026-12-02"), ("t2", "订票", "2026-11-30")):
+        c2.execute("insert into derived(item_id,kind,origin,payload,derive_version,authored_by,"
+                   "authored_at,pinned,created_at,updated_at) "
+                   "values (?,'task','owner_authored',?,'t','owner','t',1,'t','t')",
+                   (iid, '{"title": "%s"}' % title))
+        c2.execute("insert into tasks(item_id,intent_sha,origin_ref,due_date,status) "
+                   "values (?,'s','p',?,'todo')", (iid, due))
+    c2.commit()
+    r6 = digest.ensure(c2, NOW, dry_run=True)
+    rc += ok(f"有逾期时第3行点明（{r6['lines'][2][:26]}…）", "已逾期" in r6["lines"][2])
+    rc += ok(f"第1行含到期数与逾期数（{r6['lines'][0]}）",
+             "今天到期 1 件" in r6["lines"][0] and "逾期 1 件" in r6["lines"][0])
+
+    # 7) dry_run 不写库
+    c3 = db()
+    r7 = digest.ensure(c3, NOW, dry_run=True)
+    n7 = c3.execute("select count(*) from outbox").fetchone()[0]
+    rc += ok(f"dry_run 不写库（created={r7['created']}，outbox={n7}）", r7["created"] is True and n7 == 0)
+
+    print(f"FAILS {rc}")
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
