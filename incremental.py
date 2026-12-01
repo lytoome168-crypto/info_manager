@@ -62,7 +62,26 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-run", dest="dry_run", action="store_true")
     ap.add_argument("--now", default=None, help="APP_NOW；默认真实时钟（判据②要求真实时钟）")
     ap.add_argument("--notify-dry-run", action="store_true", default=True)
+    ap.add_argument("--watch", action="store_true",
+                    help="常驻：每 --interval 秒跑一���（默认干跑，不写库）")
+    ap.add_argument("--interval", type=int, default=60)
+    ap.add_argument("--rounds", type=int, default=0, help="--watch 最多跑几轮（0=无限；测试用）")
+    ap.add_argument("--stop-file", default=None, help="--watch 见到该文件就退出")
     a = ap.parse_args(argv)
+
+    if a.watch:
+        import time
+        base = [x for x in (argv if argv is not None else sys.argv[1:]) if x != "--watch"]
+        rounds = 0
+        while True:
+            rounds += 1
+            print(json.dumps({"watch_round": rounds}, ensure_ascii=False), flush=True)
+            code = main(base)
+            if a.stop_file and pathlib.Path(a.stop_file).exists():
+                return code
+            if a.rounds and rounds >= a.rounds:
+                return code
+            time.sleep(max(1, a.interval))
 
     src = pathlib.Path(a.source).resolve()
     db_path = pathlib.Path(a.db).resolve()
