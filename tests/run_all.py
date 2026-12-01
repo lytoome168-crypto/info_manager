@@ -8,7 +8,9 @@
   非 0 退出码                          -> fail
   或 输出里有行首 `FAILS n` 且 n > 0     -> fail（**即使退出码是 0**——"打印失败却退 0"是测试自身的 bug）
   退出码 0 且有行首 `SKIPPED n`         -> skip（n 累加）
-  退出码 0 其它                        -> pass
+  退出码 0 且有行首 `FAILS 0`           -> pass
+  退出码 0 但**两者都没有**             -> fail（没有结尾声明，就等于"结果不可判"；
+                                         否则"打印失败却退 0"会被漏掉——Armand 04:49）
 只认行首 `^FAILS (\d+)$` 与 `^SKIPPED (\d+)`：`WARN ... FAIL ...` 这类正文不得被当成判定。
 末尾打印 `SUMMARY pass=P fail=F skip=S`，fail>0 时退出 1。
 """
@@ -36,8 +38,11 @@ def main() -> int:
             failures.append((f.name, out.strip().splitlines()[-3:]))
         elif m_skip:
             skipped += int(m_skip.group(1))
-        else:
+        elif m_fail:
             passed += 1
+        else:
+            failed += 1
+            failures.append((f.name, ["缺少结尾声明（FAILS n / SKIPPED n）——结果不可判"]))
     for name, tail in failures:
         print(f"FAILED {name}")
         for line in tail:
