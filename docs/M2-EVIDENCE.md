@@ -805,3 +805,11 @@ valid_from/valid_until/stale_after/status/supersedes）与 `fact_uses`（每次�
 - 负控复测：④ 删 `docs/C5-C6-DRAFT.md` → 只 1 条 FAIL、`unique_offenders=1`；
   ⑤ 往清单塞 `sandboxxyz/f.md` → 只 1 条 FAIL、`unique_offenders=1`；恢复后 `FAILS 0`。
 - Armand 的区分我照记：①②③ 证明判据有牙（③ 还证明"规则外目录不误报"），④⑤ 是计数口径问题不是红线问题。
+
+## week / month 的真实语义（Armand 2026-12-02 02:16 的边界复测）
+
+- `week` = **过去 30 天 + 未来 7 天**；`month` = 过去 30 天 + 未来 30 天。
+  ​报告里不写"本周"——两个月内的任务在 `week` 与 `month` 里返回**同一批未来项**，差别只在"7 天后到 30 天后"那段。
+- 边界实测（今天 2026-12-02，`LOOKBACK_DAYS=30`）：29 天前在、**正好 30 天在（`<=` 含当天）**、31 天前不在。
+  ​"29/31 都对"不能区分 `<=` 与 `<`，只有"正好 30 天"能——所以这条单独写。
+- `done/closed` 一律不导出；超过 30 天仍逾期的不进日历，但必须在简报第 3 行点名。
