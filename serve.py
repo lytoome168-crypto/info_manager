@@ -83,6 +83,15 @@ def api_payload(path: str, query: dict | None = None) -> dict:
     _env_now = os.environ.get("APP_NOW")
     _now = (datetime.datetime.fromisoformat(_env_now) if _env_now
             else datetime.datetime.now(TZ))
+    if path == "/api/ics":
+        import ics
+        con = _connect()
+        try:
+            body = ics.from_db(con, (query.get("range") or ["week"])[0], _now)
+        finally:
+            con.close()
+        return {"__raw__": body, "__ctype__": "text/calendar; charset=utf-8",
+                "__disposition__": 'attachment; filename="profile-week.ics"'}
     if path == "/api/candidates":
         import ask
         con = _connect()
@@ -152,6 +161,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _json(self, code: int, payload: dict) -> None:
+        if "__raw__" in payload:                 # 非 JSON 响应（ICS）
+            self._send(code, payload["__raw__"].encode("utf-8"), payload["__ctype__"])
+            return
         self._send(code, json.dumps(payload, ensure_ascii=False).encode(), "application/json")
 
     def do_GET(self):                      # noqa: N802
@@ -163,6 +175,15 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/"):
             payload = api_payload(path, query)
             # 未知 /api：404，不用 200+error（Carter 11:05 第 2 条）
+            if "__raw__" in payload:
+                self.send_response(200)
+                self.send_header("Content-Type", payload["__ctype__"])
+                self.send_header("Content-Disposition", payload["__disposition__"])
+                raw = payload["__raw__"].encode("utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             self._json(200 if payload.get("error") != "not_found" else 404, payload)
             return
         if path not in PAGES:

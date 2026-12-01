@@ -1,0 +1,77 @@
+"""ICS 导出：RFC 5545 的六条硬约束（Carter 2026-12-02 01:43）。
+
+判据都是"能被机器判"的：
+1 UID 固定 `task_id@profile.local`（同一任务重复导出不产生重复事件）
+2 `DTSTART;TZID=Asia/Shanghai`（不用 UTC，避免时区显示错）
+3 `VALARM TRIGGER:-PT30M`
+4 每行 ≤ 75 **字节**（中文按 UTF-8 算），续行以单个空格开头
+5 换行一律 CRLF；首行 BEGIN:VCALENDAR、末行 END:VCALENDAR
+6 逗号/分号/反斜杠/换行转义；非法日期不导出（不猜）
+"""
+import datetime
+import pathlib
+import sys
+
+ROOT = pathlib.Path(__file__).parent.parent
+sys.path.insert(0, str(ROOT))
+
+import ics  # noqa: E402
+
+NOW = datetime.datetime(2026, 12, 2, 9, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
+
+
+def ok(label, cond):
+    print(("ok   " if cond else "FAIL ") + label)
+    return 0 if cond else 1
+
+
+def main():
+    rc = 0
+    rows = [
+        {"item_id": "pwa:abc123", "title": "提交材料", "due_date": "2026-12-03"},
+        {"item_id": "pwa:def456", "title": "报名, 缴费; 确认\\复核", "due_date": "2026-12-05"},
+        {"item_id": "pwa:ghi789", "title": "无到期日", "due_date": None},
+        {"item_id": "pwa:jkl012", "title": "非法日期", "due_date": "2026-13-45"},
+        {"item_id": "pwa:长" * 40, "title": "标题很长" * 30, "due_date": "2026-12-06"},
+    ]
+    text = ics.build(rows, NOW)
+
+    rc += ok("首行 BEGIN:VCALENDAR、末行 END:VCALENDAR",
+             text.startswith("BEGIN:VCALENDAR\r\n") and text.endswith("END:VCALENDAR\r\n"))
+    rc += ok("只用 CRLF（没有孤立 \\n）", "\n" not in text.replace("\r\n", ""))
+    rc += ok("UID 固定 task_id@profile.local", "UID:pwa:abc123@profile.local" in text)
+    rc += ok("DTSTART 带 TZID=Asia/Shanghai",
+             "DTSTART;TZID=Asia/Shanghai:20261203T180000" in text)
+    rc += ok("VALARM 提前 30 分钟", text.count("TRIGGER:-PT30M") == 3)   # 三条合法事件
+
+    # 只有 3 条事件：无 due_date、非法日期被跳过
+    rc += ok("无到期日与非法日期都不导出", text.count("BEGIN:VEVENT") == 3)
+
+    # 转义：逗号 ; 反斜杠 ; 分号
+    rc += ok("逗号/分号/反斜杠被转义",
+             "SUMMARY:报名\\, 缴费\\; 确认\\\\复核" in text)
+
+    # 行折叠：每个物理行 ≤ 75 字节，续行以空格开头
+    phys = text.split("\r\n")
+    too_long = [l for l in phys if len(l.encode("utf-8")) > 75]
+    rc += ok(f"每行 ≤ 75 字节（超长 {len(too_long)} 行）", not too_long)
+    folded = [l for l in phys if l.startswith(" ")]
+    rc += ok(f"存在续行且续行以单个空格开头（{len(folded)} 行）", len(folded) > 0)
+
+    # 同一任务导两次，UID 相同（日历不会产生重复事件）
+    t2 = ics.build(rows[:1], NOW)
+    uid1 = [l for l in text.split("\r\n") if l.startswith("UID:pwa:abc123")][0]
+    uid2 = [l for l in t2.split("\r\n") if l.startswith("UID:pwa:abc123")][0]
+    rc += ok("同一任务两次导出 UID 相同", uid1 == uid2)
+
+    # 空库：合法但无事件（不是报错、不是空串）
+    empty = ics.build([], NOW)
+    rc += ok("无任务时仍是合法 VCALENDAR（0 事件）",
+             empty.startswith("BEGIN:VCALENDAR") and empty.count("BEGIN:VEVENT") == 0)
+
+    print(f"FAILS {rc}")
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
