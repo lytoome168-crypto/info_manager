@@ -15,6 +15,7 @@ import datetime
 import sqlite3
 
 TZID = "Asia/Shanghai"
+TZ = datetime.timezone(datetime.timedelta(hours=8))
 MAX_OCTETS = 75
 PRODID = "-//vannevar-bash//profile-mvp//ZH"
 
@@ -105,6 +106,9 @@ def week_range(now: datetime.datetime, days: int = 7) -> tuple[datetime.date, da
     return today, today + datetime.timedelta(days=days - 1)
 
 
+LOOKBACK_DAYS = 30      # 周/月视图只回看 30 天：更早的逾期任务不进日历（Armand 2026-12-02 02:02 取 C）
+
+
 def from_db(con: sqlite3.Connection, range_: str, now: datetime.datetime) -> str:
     """range_: 'week'（默认）/ 'month' / 'all'。"""
     if range_ not in ("week", "month", "all"):
@@ -118,8 +122,11 @@ def from_db(con: sqlite3.Connection, range_: str, now: datetime.datetime) -> str
     args: tuple = ()
     if days:
         _start, end = week_range(now, days)
-        sql += " and t.due_date <= ?"
-        args = (end.isoformat(),)
+        # 下界：只回看 LOOKBACK_DAYS（含过期未做的短期任务）；更早的不进日历，
+        # 否则一个 2020 年的旧任务会永远躺在每次导出里
+        floor = (now.astimezone(TZ).date() - datetime.timedelta(days=LOOKBACK_DAYS)).isoformat()
+        sql += " and t.due_date between ? and ?"
+        args = (floor, end.isoformat())
     sql += " order by t.due_date, t.item_id"
     rows = [dict(zip(("item_id", "due_date", "status", "title"), r))
             for r in con.execute(sql, args)]

@@ -91,6 +91,27 @@ def main():
     rc += ok("合法 range=week 不抛错", ok_week.startswith("BEGIN:VCALENDAR"))
     con.close()
 
+    # 周视图下界：2020 年的旧任务不进、10 天前的过期任务进（Armand 2026-12-02 02:02 取 C）
+    import sqlite3 as _sq
+    c2 = _sq.connect(":memory:")
+    c2.executescript((ROOT / "schema.sql").read_text(encoding="utf-8"))
+    for iid, due in (("old2020", "2020-01-01"), ("recent_overdue", "2026-11-22"),
+                     ("soon", "2026-12-05"), ("far", "2027-06-01")):
+        c2.execute("insert into derived(item_id,kind,origin,payload,derive_version,authored_by,"
+                   "authored_at,pinned,created_at,updated_at) "
+                   "values (?,'task','owner_authored','{}','t','owner','t',1,'t','t')", (iid,))
+        c2.execute("insert into tasks(item_id,intent_sha,origin_ref,due_date,status) "
+                   "values (?,'s','p',?,'todo')", (iid, due))
+    c2.commit()
+    body = ics.from_db(c2, "week", NOW)
+    rc += ok("week 不含 2020 年的旧任务", "UID:old2020@" not in body)
+    rc += ok("week 含 10 天前的过期任务", "UID:recent_overdue@" in body)
+    rc += ok("week 含本周即将到期", "UID:soon@" in body)
+    rc += ok("week 不含 7 天之外", "UID:far@" not in body)
+    allbody = ics.from_db(c2, "all", NOW)
+    rc += ok("all 含全部四条（无上下界）", allbody.count("BEGIN:VEVENT") == 4)
+    c2.close()
+
     # 空库：合法但无事件（不是报错、不是空串）
     empty = ics.build([], NOW)
     rc += ok("无任务时仍是合法 VCALENDAR（0 事件）",
