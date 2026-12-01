@@ -2,8 +2,7 @@
   const state = window.__INITIAL_STATE__ || { tasks: [], candidates: [], groups: [], facetCounts: [], settings: {} };
   let currentPath = window.location.pathname;
   let toastTimer;
-  let longPressTimer;
-  let longPressTriggered = false;
+  let aiHistory = [];
   let settingsDraftDirty = false;
 
   const statusLabel = { todo: '待处理', in_progress: '处理中', done: '已完成', closed: '已关闭' };
@@ -52,30 +51,59 @@
   const hero = (kind, metric, note) => `<section class="hero-band hero-${kind}" aria-label="页面摘要"><div class="hero-copy"><strong>${escapeHTML(metric)}</strong><span>${escapeHTML(note)}</span></div></section>`;
   const taskPriority = task => task.due.startsWith('overdue') ? 0 : task.due === 'today' ? 1 : 2;
   const sortTasks = tasks => [...tasks].sort((a, b) => taskPriority(a) - taskPriority(b) || String(a.dueLabel).localeCompare(String(b.dueLabel), 'zh-CN'));
+  const questions = ['今天先做什么', '这周我答应了什么', '哪个群该安静了'];
   const answerFor = question => {
     const candidates = [...state.candidates].sort((a, b) => (candidateTimeRank[b.time] || 0) - (candidateTimeRank[a.time] || 0));
     const evidence = candidates.slice(0, 3).map(candidate => ({
       group: candidate.group,
       time: candidate.time,
-      quote: candidate.quote.replace(/[“”]/g, '')
+      quote: candidate.quote.replace(/[“”]/g, ''),
+      candidateId: candidate.id
     }));
-    if (!evidence.length) return { conclusion: '没有找到依据', evidence: [] };
-    const conclusion = question === '今天先做什么'
+    const normalized = question.trim();
+    const kind = normalized === '今天先做什么' || /今天|逾期|先做/.test(normalized) ? 'today'
+      : normalized === '这周我答应了什么' || /这周|答应|承诺|重要/.test(normalized) ? 'week'
+        : normalized === '哪个群该安静了' || /群|安静|提醒/.test(normalized) ? 'groups' : 'unknown';
+    if (kind === 'unknown') return { state: 'unable', conclusion: '这个问题我现在还答不了，可以试试下面三个', evidence: [] };
+    if (!evidence.length) return { state: 'unable', conclusion: '这个问题我现在还答不了，可以试试下面三个', evidence: [] };
+    const conclusion = kind === 'today'
       ? `先处理 ${overdueCount() ? `${overdueCount()} 件逾期任务` : `${todayCount()} 件今天到期任务`}`
-      : question === '这周我答应了什么'
+      : kind === 'week'
         ? `本周有 ${state.summary?.importantCandidates ?? state.candidates.filter(item => item.important).length} 条候选已标重要`
         : `${hitGroupCount()} 个群有命中，先检查提醒策略`;
-    return { conclusion, evidence };
+    return { state: 'answered', conclusion, evidence };
   };
-  const aiAnswerMarkup = question => {
-    const answer = answerFor(question);
-    return `<div class="ai-conclusion"><strong>${escapeHTML(answer.conclusion)}</strong>${answer.evidence.length ? `<div class="ai-evidence">${answer.evidence.map(item => `<button class="ai-evidence-row" type="button"><span><b>[${escapeHTML(item.group)}] ${escapeHTML(item.time)}</b><span>${escapeHTML(item.quote)}</span></span><span class="ai-arrow" aria-hidden="true">→</span></button>`).join('')}</div><small>依据 ${answer.evidence.length} 条 · 可点开原话</small>` : '<p>没有找到依据</p>'}</div>`;
+  const aiAnswerMarkup = answer => {
+    if (answer.state === 'loading') return '<div class="ai-loading" role="status" aria-label="正在整理依据"><i></i><i></i><i></i></div>';
+    if (answer.state === 'unable') return `<div class="ai-unable"><strong>${escapeHTML(answer.conclusion)}</strong><p>我只处理任务、承诺和群提醒这三类问题。</p></div>`;
+    return `<div class="ai-conclusion"><strong>${escapeHTML(answer.conclusion)}</strong><div class="ai-evidence">${answer.evidence.slice(0, 3).map(item => `<button class="ai-evidence-row" type="button" data-source-candidate="${escapeHTML(item.candidateId)}"><span><b>${escapeHTML(item.group)} · ${escapeHTML(item.time)}</b><span>${escapeHTML(item.quote)}</span></span><span class="ai-arrow" aria-hidden="true">→</span></button>`).join('')}</div><small>依据 ${answer.evidence.length} 条 · 点开看原话</small></div>`;
+  };
+  const aiThreadMarkup = () => {
+    if (!aiHistory.length) return `<div class="ai-empty"><strong>把零散信息变成下一步</strong><p>我会根据任务、承诺和群提醒回答。</p><p>每条回答都显示对应的原话依据。</p></div>`;
+    return aiHistory.map(item => `<article class="ai-thread-item"><p class="ai-question-text">${escapeHTML(item.question)}</p>${aiAnswerMarkup(item.answer)}</article>`).join('');
+  };
+  const scrollAI = () => { const thread = $('[data-ai-thread]'); if (thread) thread.scrollTop = thread.scrollHeight; };
+  const appendAIQuestion = question => {
+    aiHistory.push({ question, answer: { state: 'loading' } });
+    renderAIPanel();
+    setTimeout(() => {
+      const item = aiHistory[aiHistory.length - 1];
+      if (!item || item.answer.state !== 'loading') return;
+      item.answer = answerFor(question);
+      renderAIPanel();
+    }, 220);
+  };
+  const renderAIPanel = () => {
+    const panel = $('.ai-panel');
+    if (!panel) return;
+    const thread = $('[data-ai-thread]');
+    if (thread) thread.innerHTML = aiThreadMarkup();
+    scrollAI();
   };
   const openAIPanel = () => {
-    const questions = ['今天先做什么', '这周我答应了什么', '哪个群该安静了'];
-    $('#sheet-root').innerHTML = `<div class="ai-backdrop" data-close-ai><section class="ai-panel" role="dialog" aria-modal="true" aria-label="问一句"><div class="ai-panel-handle"></div><div class="ai-panel-top"><strong>今天 · ${todayCount()} 件任务 · ${state.candidates.length} 条候选</strong><button class="ai-close" type="button" data-close-ai aria-label="关闭">×</button></div><div class="ai-questions">${questions.map(question => `<button type="button" class="ai-question" data-ai-question="${question}">${question}</button>`).join('')}</div><div class="ai-answer" data-ai-answer>${aiAnswerMarkup(questions[0])}</div><form class="ai-input-row" data-ai-form><input name="question" placeholder="直接说，比如“明天交表”" aria-label="输入问题"><button type="submit" aria-label="发送">→</button></form></section></div>`;
+    $('#sheet-root').innerHTML = `<div class="ai-backdrop" data-close-ai><section class="ai-panel" role="dialog" aria-modal="true" aria-label="问一句"><div class="ai-panel-handle"></div><div class="ai-panel-top"><strong>今天 · ${todayCount()} 件任务 · ${state.candidates.length} 条候选</strong><button class="ai-new" type="button" data-new-ai>新对话</button></div><div class="ai-questions">${questions.map(question => `<button type="button" class="ai-question" data-ai-question="${question}">${question}</button>`).join('')}</div><div class="ai-thread" data-ai-thread>${aiThreadMarkup()}</div><form class="ai-input-row" data-ai-form><input name="question" placeholder="直接说，比如“明天交表”" aria-label="输入问题"><button type="submit" aria-label="发送">→</button></form></section></div>`;
+    scrollAI();
   };
-
   async function request(url, options = {}) {
     const response = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...options });
     const body = await response.json().catch(() => ({}));
@@ -123,8 +151,8 @@
     const dueClass = task.due.startsWith('overdue') ? ' overdue' : '';
     return `<article class="task-row${isDone ? ' is-done' : ''}${primary ? ' task-row-primary' : ''}" data-task-id="${task.id}">
       <button class="status-dot ${task.status}" data-status-task="${task.id}" aria-label="${escapeHTML(statusLabel[task.status])}，点击切换状态" title="点击切换状态"><span class="status-dot-mark" aria-hidden="true"></span><span class="status-dot-label">${escapeHTML(statusLabel[task.status])}</span></button>
-      <div class="task-content"><div class="task-title">${escapeHTML(task.title)}</div><div class="task-meta"><div class="task-meta-line"><span class="${dueClass.trim()}">${escapeHTML(task.dueLabel)}</span><span>${task.muted ? '已静音' : '未静音'}</span></div><div class="task-meta-line"><span class="${task.important ? 'important' : ''}">${task.important ? '重要' : '普通'}</span><span>来源：${escapeHTML(task.source)}</span></div></div></div>
-      <div class="task-actions"><button class="complete-btn" data-complete-task="${task.id}" ${isDone ? 'disabled' : ''}>${isDone ? '完成' : '完成'}</button></div>
+      <div class="task-content"><div class="task-title">${escapeHTML(task.title)}</div><div class="task-meta"><div class="task-meta-line"><span class="${dueClass.trim()}">${escapeHTML(task.dueLabel)}</span><span>${escapeHTML(statusLabel[task.status])}</span>${primary ? `<span>${task.muted ? '已静音' : '未静音'}</span>` : ''}</div>${primary ? `<div class="task-meta-line"><span class="${task.important ? 'important' : ''}">${task.important ? '重要' : '普通'}</span><button class="source-link" type="button" data-source-task="${escapeHTML(task.id)}">来源：${escapeHTML(task.source)}</button></div>` : ''}</div></div>
+      <div class="task-actions"><button class="complete-btn" data-complete-task="${task.id}" ${isDone ? 'disabled' : ''}>${isDone ? '完成' : '完成'}</button><button class="task-menu" data-task-menu="${escapeHTML(task.id)}" aria-label="更多操作">…</button></div>
     </article>`;
   }
 
@@ -134,8 +162,7 @@
     const secondary = actionable.slice(1);
     const todayNotice = todayCount() === 0 ? '<p class="notice">今天没有到期任务；当前列表只显示逾期或今天到期的任务。</p>' : '';
     const overdueNotice = overdueCount() === 0 ? '<p class="notice">当前没有逾期任务。</p>' : '<p class="notice">逾期任务会留在这里，直到状态改成已完成或已关闭。</p>';
-    return shell(`${pageHeader('today', `今天有 ${todayCount()} 件到期任务。`, `其中 ${overdueCount()} 件逾期；列表按截止日和当前状态显示。`, todayCount(), `${todayLabel()} · ${overdueCount()} 件已逾期`)}
-      <div class="stat-strip"><strong><span class="dot"></span>今天 ${todayCount()} 件到期 / ${overdueCount()} 件逾期</strong><small>下拉刷新<br>数据量小，不自动加载更多</small></div>
+    return shell(`${pageHeader('today', `今天先处理最紧要的一件事。`, `逾期和今天到期的任务排在前面。`, todayCount(), `${todayLabel()} · ${overdueCount()} 件已逾期`)}
       <section><div class="section-head"><h2>任务</h2><small>共 ${actionable.length} 条</small></div>${primary ? `<div class="primary-card">${taskRow(primary, true)}</div>` : `<div class="empty-state"><strong>今天没有到期任务</strong>把下一件事写进底部输入框，日期可以留空。</div>`}${secondary.length ? `<div class="secondary-group"><div class="secondary-group-head"><span>其余 ${secondary.length} 条</span><button type="button" data-toggle-group="today-secondary">展开</button></div><div class="secondary-items" data-group-content="today-secondary">${secondary.map(taskRow).join('')}</div></div>` : ''}</section>
       ${todayNotice}${overdueNotice}`, true);
   }
@@ -146,8 +173,8 @@
     return `<article class="candidate-card${cardClass}${primary ? ' candidate-card-primary' : ''}" data-candidate-id="${candidate.id}">
       <div class="candidate-topline"><strong>${escapeHTML(candidate.group)}</strong><span>${escapeHTML(candidate.time)}</span></div>
       <div class="trigger">触发：${escapeHTML(candidate.trigger)}</div>
-      <p class="quote">${escapeHTML(candidate.quote)}</p>
-      <div class="candidate-foot">${footerStatus}<div class="candidate-actions"><button class="chip-btn${candidate.important ? ' primary' : ''}" data-candidate-action="important" data-candidate-id="${candidate.id}" ${candidate.important ? 'disabled' : ''}>重要</button><button class="chip-btn" data-candidate-action="irrelevant" data-candidate-id="${candidate.id}" ${candidate.relevant === false ? 'disabled' : ''}>无关</button><button class="chip-btn" data-candidate-action="convert_task" data-candidate-id="${candidate.id}" ${candidate.converted ? 'disabled' : ''}>转任务</button></div></div>
+      <button class="quote source-link" type="button" data-source-candidate="${escapeHTML(candidate.id)}">${escapeHTML(candidate.quote)}</button>
+      <div class="candidate-foot">${footerStatus}<div class="candidate-actions"><button class="chip-btn primary" data-candidate-action="convert_task" data-candidate-id="${candidate.id}" ${candidate.converted ? 'disabled' : ''}>转任务</button><button class="chip-btn secondary" data-candidate-action="important" data-candidate-id="${candidate.id}" ${candidate.important ? 'disabled' : ''}>重要</button><button class="chip-btn text" data-candidate-action="irrelevant" data-candidate-id="${candidate.id}" ${candidate.relevant === false ? 'disabled' : ''}>无关</button></div></div>
     </article>`;
   }
 
@@ -157,8 +184,7 @@
     const weeklyTotal = state.summary?.weeklyCandidates ?? state.candidates.length;
     const primary = candidates[0];
     const secondary = candidates.slice(1);
-    return shell(`${pageHeader('important', '值得看，就留在这里。', '候选消息只做判断，不修改原始记录。', weeklyTotal, `本周 · 已标重要 ${importantTotal}`)}
-      <div class="stat-strip"><strong><span class="dot"></span>本周 ${weeklyTotal} 条，已标重要 ${importantTotal} 条</strong><small>按时间倒序<br>原话最多两行</small></div>
+    return shell(`${pageHeader('important', '先看这些，再决定要不要处理。', '按时间排好，原话和来源都保留。', weeklyTotal, `本周 · 已标重要 ${importantTotal}`)}
       <section><div class="section-head"><h2>候选消息</h2><small>${unreadCount() ? `${unreadCount()} 条未读` : '已看完这一批'}</small></div>${primary ? `<div class="primary-card">${candidateCard(primary, true)}</div>` : `<div class="empty-state"><strong>这周没有候选消息</strong>这个列表会在有点名、订单、名单或截止命中时出现。</div>`}${secondary.length ? `<div class="secondary-group"><div class="secondary-group-head"><span>其余 ${secondary.length} 条</span><button type="button" data-toggle-group="candidate-secondary">展开</button></div><div class="secondary-items" data-group-content="candidate-secondary">${secondary.map(candidateCard).join('')}</div></div>` : ''}</section>`, false);
   }
 
@@ -205,6 +231,9 @@
   function openTaskSheet(task) {
     openSheet(`<div class="sheet-handle"></div><h2>处理这件事</h2><p>${escapeHTML(task.title)} · 当前：${statusLabel[task.status]}</p><button class="sheet-option" data-sheet-mute="${task.id}"><span>${task.muted ? '取消静音' : '静音这个任务'}</span></button><button class="sheet-option" data-sheet-reschedule="${task.id}"><span>改期到明天</span></button><button class="sheet-close" data-close-sheet>取消</button>`);
   }
+  function openSourceSheet(item) {
+    openSheet(`<div class="sheet-handle"></div><h2>原话来源</h2><div class="source-detail"><strong>${escapeHTML(item.group || item.source || '未注明来源')}</strong><span>${escapeHTML(item.time || '时间未注明')}</span><p>${escapeHTML((item.quote || '').replace(/[“”]/g, ''))}</p></div><button class="sheet-close" data-close-sheet>关闭</button>`);
+  }
 
   function openFacetSheet(facet) {
     const examples = {
@@ -226,17 +255,14 @@
     if (openAI) return openAIPanel();
 
     const closeAI = event.target.closest('[data-close-ai]');
-    if (closeAI && (event.target === closeAI || event.target.closest('.ai-close'))) {
+    if (closeAI && event.target === closeAI) {
       $('#sheet-root').innerHTML = '';
       return;
     }
-
+    const newAI = event.target.closest('[data-new-ai]');
+    if (newAI) { aiHistory = []; renderAIPanel(); return; }
     const aiQuestion = event.target.closest('[data-ai-question]');
-    if (aiQuestion) {
-      const answer = $('[data-ai-answer]');
-      if (answer) answer.innerHTML = aiAnswerMarkup(aiQuestion.dataset.aiQuestion);
-      return;
-    }
+    if (aiQuestion) { appendAIQuestion(aiQuestion.dataset.aiQuestion); return; }
 
     const toggleGroup = event.target.closest('[data-toggle-group]');
     if (toggleGroup) {
@@ -276,9 +302,27 @@
       return write(statusButton, () => request(`/api/tasks/${task.id}/status`, { method: 'PATCH', body: JSON.stringify({ status: nextStatus }) }), updateTaskLocal);
     }
 
+    const taskMenu = event.target.closest('[data-task-menu]');
+    if (taskMenu) {
+      const task = state.tasks.find(item => item.id === taskMenu.dataset.taskMenu);
+      if (task) openTaskSheet(task);
+      return;
+    }
+    const sourceTask = event.target.closest('[data-source-task]');
+    if (sourceTask) {
+      const task = state.tasks.find(item => item.id === sourceTask.dataset.sourceTask);
+      if (task) openSourceSheet({ group: task.source, time: task.dueLabel, quote: task.title, source: task.source });
+      return;
+    }
+    const sourceCandidate = event.target.closest('[data-source-candidate]');
+    if (sourceCandidate) {
+      const candidate = state.candidates.find(item => item.id === sourceCandidate.dataset.sourceCandidate);
+      if (candidate) openSourceSheet(candidate);
+      return;
+    }
+
     const completeButton = event.target.closest('[data-complete-task]');
     if (completeButton) {
-      if (longPressTriggered) { longPressTriggered = false; return; }
       const task = state.tasks.find(item => item.id === completeButton.dataset.completeTask);
       if (!task) return;
       return write(completeButton, () => request(`/api/tasks/${task.id}/status`, { method: 'PATCH', body: JSON.stringify({ status: 'done' }) }), updateTaskLocal);
@@ -354,9 +398,9 @@
     if (aiForm) {
       event.preventDefault();
       const input = aiForm.querySelector('input[name="question"]');
-      const question = input.value.trim() || '今天先做什么';
-      const answer = $('[data-ai-answer]');
-      if (answer) answer.innerHTML = aiAnswerMarkup(question);
+      const question = input.value.trim();
+      if (!question) return;
+      appendAIQuestion(question);
       input.value = '';
       return;
     }
@@ -383,20 +427,6 @@
     }
   });
 
-  document.addEventListener('pointerdown', event => {
-    const complete = event.target.closest('[data-complete-task]');
-    if (!complete || complete.disabled) return;
-    longPressTriggered = false;
-    longPressTimer = setTimeout(() => {
-      longPressTriggered = true;
-      const task = state.tasks.find(item => item.id === complete.dataset.completeTask);
-      if (task) openTaskSheet(task);
-    }, 550);
-  });
-  document.addEventListener('pointerup', () => clearTimeout(longPressTimer));
-  document.addEventListener('pointercancel', () => clearTimeout(longPressTimer));
-  document.addEventListener('pointermove', () => clearTimeout(longPressTimer), { passive: true });
-  document.addEventListener('touchstart', () => {}, { passive: true });
   window.addEventListener('popstate', () => { currentPath = window.location.pathname; render(); });
   window.addEventListener('keydown', event => { if (event.key === 'Escape') $('#sheet-root').innerHTML = ''; });
   window.addEventListener('online', () => showToast('网络已恢复'));
