@@ -47,6 +47,13 @@ def fold(line: str) -> str:
     return "\r\n ".join(out)
 
 
+def _utc_stamp(now: datetime.datetime) -> str:
+    """DTSTAMP 按 RFC 必须是 UTC；朴素时间按 +08:00 解释（Armand 2026-12-02 01:52）。"""
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
+    return now.astimezone(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
 def _stamp(d: datetime.date, hh: int, mm: int) -> str:
     return f"{d.strftime('%Y%m%d')}T{hh:02d}{mm:02d}00"
 
@@ -76,7 +83,7 @@ def build(rows: list[dict], now: datetime.datetime) -> str:
         lines += [
             "BEGIN:VEVENT",
             f"UID:{r['item_id']}@profile.local",
-            f"DTSTAMP:{now.strftime('%Y%m%dT%H%M%SZ')}",
+            f"DTSTAMP:{_utc_stamp(now)}",
             f"DTSTART;TZID={TZID}:{dtstart}",
             f"DTEND;TZID={TZID}:{dtend}",
             f"SUMMARY:{escape(title)}",
@@ -104,6 +111,9 @@ LOOKBACK_DAYS = 30      # 周/月视图只回看 30 天：更早的逾期任务�
 
 def from_db(con: sqlite3.Connection, range_: str, now: datetime.datetime) -> str:
     """range_: 'week'（默认）/ 'month' / 'all'。"""
+    if range_ not in ("week", "month", "all"):
+        # 未知 range 必须报错；原来会"放宽成全部"，等于把错误请求变成更多数据
+        raise ValueError(f"bad_range:{range_}")
     days = {"week": 7, "month": 30}.get(range_, 0)
     sql = ("select t.item_id, t.due_date, t.status, "
            "       coalesce(json_extract(d.payload, '$.title'), t.item_id) as title "

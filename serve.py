@@ -88,6 +88,10 @@ def api_payload(path: str, query: dict | None = None) -> dict:
         con = _connect()
         try:
             body = ics.from_db(con, (query.get("range") or ["week"])[0], _now)
+        except ValueError as exc:
+            con.close()
+            return {"error": str(exc), "__status__": 400,
+                    "allowed": ["week", "month", "all"]}
         finally:
             con.close()
         return {"__raw__": body, "__ctype__": "text/calendar; charset=utf-8",
@@ -184,7 +188,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(raw)
                 return
-            self._json(200 if payload.get("error") != "not_found" else 404, payload)
+            status = payload.pop("__status__", None)
+            if status is None:
+                status = 200 if payload.get("error") != "not_found" else 404
+            self._json(status, payload)
             return
         if path not in PAGES:
             self._send(404, b"not found", "text/plain")
