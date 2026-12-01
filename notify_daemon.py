@@ -155,13 +155,19 @@ def _deliver_pending_outbox(con, chat: str | None, mingle: str, now_iso: str,
     返回 (sent, failed, gave_up, waiting, config_errors)。
     """
     sent = failed = gave_up = waiting = config_errors = 0
-    # 谁的 Row 走这条：候选提醒（trigger 非空）与**简报**（event='digest'，trigger 为 NULL）。
-    # 原来只按 `trigger is not null` 筛，导致 digest 行永远没有投递者（Armand 2026-12-02 02:13）。
-    # `would_send_at` 是"该发时刻"：没到点不发（digest 定在 08:00，早于它不该提前发）。
+    # 谁的 Row 走这条：**不绑定任务的**那些（`task_id is null`）。
+    #   候选提醒 / 简报 / 弹窗失败回退 都是 task_id 为 NULL；
+    #   任务提醒是 task_id 非空，由 one_round() 里的 plan 路径直接发，这里再发就是重复。
+    #
+    # 为什么不再按 event 名字枚举：今晚两次掉进同一个洞（digest 02:13、toast_fallback 02:26）——
+    # 每加一种"非任务来源"的行，就得记得往筛选里补一个名字。用 task_id 判"归属"，
+    # 新增来源不用改这里（Armand 2026-12-02 02:26）。
+    #
+    # `would_send_at` 是"该发时刻"：没到点不发（简报定在 08:00，早于它不该提前发）。
     rows = con.execute("""select dedupe_key, body, attempts, next_retry_at, gave_up
                             from outbox
                            where sent_at is null and coalesce(muted,0)=0
-                             and (trigger is not null or event='digest')
+                             and task_id is null
                              and would_send_at <= ?
                            order by id limit ?""", (now_iso, limit)).fetchall()
     for dedupe_key, body, attempts, next_retry_at, row_gave_up in rows:
