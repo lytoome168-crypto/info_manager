@@ -19,6 +19,8 @@ import sqlite3
 
 TZ = datetime.timezone(datetime.timedelta(hours=8))
 DIGEST_HOUR = 8
+QUIET_FROM_HOUR = 23
+STALE_DAYS = 30           # 与 ics.LOOKBACK_DAYS 同一口径：日历不看，但简报要点名      # 23:00 起是静默段（与 outbox/daemon 同一口径）
 
 
 def _key(now: datetime.datetime) -> str:
@@ -47,11 +49,20 @@ def build_text(con: sqlite3.Connection, now: datetime.datetime) -> str:
         "select count(*) from candidates where related=1 and sent_at is not null and sent_at >= ? "
         "  and reason in ('mention','mention_by_service','mention_broadcast')", (cut,)).fetchone()[0]
 
+    # "最急一件"只在**没烂过头**的范围内选：超过 STALE_DAYS 的单独计数（见 line3）
+    floor = (today - datetime.timedelta(days=STALE_DAYS)).isoformat()
     urgent = con.execute(
         "select t.item_id, t.due_date, coalesce(json_extract(dd.payload,'$.title'), t.item_id) "
         "  from tasks t left join derived dd on dd.item_id=t.item_id "
-        " where t.status in ('todo','in_progress') and t.due_date is not null and t.due_date <= ? "
-        " order by t.due_date asc, t.item_id asc limit 1", (d,)).fetchone()
+        " where t.status in ('todo','in_progress') and t.due_date is not null "
+        "   and t.due_date <= ? and t.due_date >= ? "
+        " order by t.due_date asc, t.item_id asc limit 1", (d, floor)).fetchone()
+
+    # 超过 30 天仍逾期：不进日历（Carter 2026-12-02 02:13），但必须在简报里出现
+    stale_overdue = con.execute(
+        "select count(*) from tasks where status in ('todo','in_progress') "
+        "  and due_date is not null and due_date < ?",
+        ((today - datetime.timedelta(days=STALE_DAYS)).isoformat(),)).fetchone()[0]
 
     records = con.execute("select count(*) from records").fetchone()[0]
     outbox_pending = con.execute(
@@ -63,8 +74,12 @@ def build_text(con: sqlite3.Connection, now: datetime.datetime) -> str:
         item_id, due, title = urgent
         when = "已逾期" if due < d else "今天截止"
         line3 = f"最急一件：{when} {due} — {title}"
+    elif stale_overdue:
+        line3 = f"有 {stale_overdue} 条逾期超过 {STALE_DAYS} 天，建议关闭或改期"
     else:
         line3 = "今天没有硬截止，可以按自己的节奏"
+    if urgent and stale_overdue:
+        line3 += f"（另有 {stale_overdue} 条逾期超过 {STALE_DAYS} 天，建议关闭或改期）"
     line4 = f"系统状态：档案 {records:,} 行，待发 {outbox_pending} 条，采集源已接（只读）"
 
     return "\n".join([line1, line2, line3, line4])
@@ -80,7 +95,13 @@ def schedule_at(now: datetime.datetime) -> str:
     """
     t = now.astimezone(TZ)
     eight = t.replace(hour=DIGEST_HOUR, minute=0, second=0, microsecond=0)
-    return (eight if t < eight else t).isoformat(timespec="seconds")
+    if t < eight:
+        return eight.isoformat(timespec="seconds")           # 凌晨生成 -> 等今天 08:00
+    if t.hour >= QUIET_FROM_HOUR:                             # 23:00 之后 -> 次日 08:00
+        nxt = (t + datetime.timedelta(days=1)).replace(
+            hour=DIGEST_HOUR, minute=0, second=0, microsecond=0)
+        return nxt.isoformat(timespec="seconds")
+    return t.isoformat(timespec="seconds")
 
 
 def ensure(con: sqlite3.Connection, now: datetime.datetime, *, dry_run: bool = True) -> dict:
