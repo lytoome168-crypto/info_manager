@@ -8,6 +8,7 @@ import datetime
 import pathlib
 import sqlite3
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
@@ -119,8 +120,54 @@ def main():
              digest.schedule_at(early) == "2026-12-02T08:00:00+08:00")
     rc += ok(f"09:00 生成 -> 不指向过去（{digest.schedule_at(late)}）",
              digest.schedule_at(late) == "2026-12-02T09:00:00+08:00")
-    rc += ok(f"23:59 生成 -> 不低于 now（{digest.schedule_at(night)}）",
-             digest.schedule_at(night) == "2026-12-02T23:59:00+08:00")
+    rc += ok(f"23:59 生成 -> 次日 08:00（{digest.schedule_at(night)}）",
+             digest.schedule_at(night) == "2026-12-03T08:00:00+08:00")
+
+    # 11) 静默段：23:59 生成 -> 次日 08:00（不是 23:59）
+    rc += ok(f"23:59 生成 -> 次日 08:00（{digest.schedule_at(night)}）",
+             digest.schedule_at(night) == "2026-12-03T08:00:00+08:00")
+
+    # 12) digest 行**真的有人发**（Armand 2026-12-02 02:13 的硬事实）
+    import notify_daemon
+    c5 = db()
+    digest.ensure(c5, NOW, dry_run=False)
+    key = c5.execute("select dedupe_key from outbox").fetchone()[0]
+    # 未到点了不该发
+    early_iso = datetime.datetime(2026, 12, 2, 7, 0, tzinfo=TZ).isoformat(timespec="seconds")
+    s0, f0, g0, w0, _ = notify_daemon._deliver_pending_outbox(c5, "ccrpn", "/bin/false", early_iso)
+    still = c5.execute("select sent_at from outbox where dedupe_key=?", (key,)).fetchone()[0]
+    rc += ok(f"未到 08:00 不发（sent={s0}, sent_at={still}）", s0 == 0 and still is None)
+    # 到点才发（用桩脚本模拟 mingle 成功）
+    stub_dir = pathlib.Path(tempfile.mkdtemp())
+    NL = chr(10)
+    stub_py = stub_dir / "stub.py"
+    stub_py.write_text(NL.join([
+        "import sys, pathlib, time",
+        "d = pathlib.Path(sys.argv[0] + '.calls'); d.mkdir(exist_ok=True)",
+        "(d / (str(time.time_ns()) + '.txt')).write_text(sys.stdin.read(), encoding='utf-8')",
+        "print('stub-ok')",
+    ]) + NL, encoding="utf-8")
+    stub_cmd = stub_dir / "stub.cmd"
+    stub_cmd.write_text("@echo off" + NL + f'"{sys.executable}" "{stub_py}" %*' + NL, encoding="utf-8")
+    ok_iso = datetime.datetime(2026, 12, 2, 8, 5, tzinfo=TZ).isoformat(timespec="seconds")
+    s1, f1, g1, w1, _ = notify_daemon._deliver_pending_outbox(c5, "ccrpn", str(stub_cmd), ok_iso)
+    sent_at = c5.execute("select sent_at from outbox where dedupe_key=?", (key,)).fetchone()[0]
+    rc += ok(f"到点后有人发（sent={s1}, failed={f1}, sent_at 有值={bool(sent_at)}）",
+             s1 == 1 and sent_at is not None)
+
+    # 13) 超过 30 天逾期：不进日历但必须进简报（Carter 2026-12-02 02:13）
+    c6 = db()
+    c6.execute("insert into derived(item_id,kind,origin,payload,derive_version,authored_by,"
+               "authored_at,pinned,created_at,updated_at) "
+               "values ('ancient','task','owner_authored','{}','t','owner','t',1,'t','t')")
+    c6.execute("insert into tasks(item_id,intent_sha,origin_ref,due_date,status) "
+               "values ('ancient','s','p','2020-01-01','todo')")
+    c6.commit()
+    r6b = digest.ensure(c6, NOW, dry_run=True)
+    rc += ok(f"超 30 天逾期进简报第3行（{r6b['lines'][2][:30]}…）", "逾期超过 30 天" in r6b["lines"][2])
+    import ics as _ics
+    body6 = _ics.from_db(c6, "week", NOW)
+    rc += ok("同一条不进周日历（两边分工）", "UID:ancient@" not in body6)
 
     # 7) dry_run 不写库
     c3 = db()
