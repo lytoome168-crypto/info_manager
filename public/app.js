@@ -9,18 +9,32 @@
   const policyLabel = { unset: '未设置', collect: '只收集', speak: '可出声' };
   const candidateTimeRank = { '今天 16:42': 4, '今天 11:08': 3, '昨天 19:26': 2, '周一 09:18': 1 };
   const navItems = [
-    { path: '/', label: '今日', glyph: '01' },
-    { path: '/important', label: '重要', glyph: '02' },
-    { path: '/facets', label: '分面', glyph: '03' },
-    { path: '/settings', label: '设置', glyph: '04' }
+    { path: '/', label: '今日' },
+    { path: '/important', label: '重要' },
+    { path: '/facets', label: '分面' },
+    { path: '/settings', label: '设置' }
   ];
 
   const $ = (selector, root = document) => root.querySelector(selector);
   const escapeHTML = (value = '') => String(value).replace(/[&<>'"]/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[char]));
+  const dateKey = date => {
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+  };
+  const todayLabel = () => {
+    const date = new Date();
+    const weekday = new Intl.DateTimeFormat('zh-CN', { weekday: 'short' }).format(date);
+    return `今日 · ${date.getMonth() + 1}月${date.getDate()}日 · ${weekday}`;
+  };
   const dateToDue = value => {
     if (!value) return { due: 'today', dueLabel: '今天' };
-    if (value === '2026-12-01') return { due: 'today', dueLabel: '今天' };
-    if (value === '2026-12-02') return { due: 'tomorrow', dueLabel: '明天' };
+    const today = new Date();
+    const tomorrow = new Date(today);
+    tomorrow.setDate(today.getDate() + 1);
+    if (value === dateKey(today)) return { due: 'today', dueLabel: '今天' };
+    if (value === dateKey(tomorrow)) return { due: 'tomorrow', dueLabel: '明天' };
     return { due: value, dueLabel: value.replace(/^(\d{4})-(\d{2})-(\d{2})$/, '$2 月 $3 日') };
   };
   const showToast = (message, error = false) => {
@@ -59,7 +73,7 @@
   function nav() {
     return `<nav class="bottom-nav" aria-label="主导航"><div class="bottom-nav-inner">${navItems.map(item => `
       <button class="nav-item${currentPath === item.path ? ' active' : ''}" data-nav="${item.path}" aria-current="${currentPath === item.path ? 'page' : 'false'}">
-        <span class="nav-glyph">${item.glyph}</span><span>${item.label}</span>${item.path === '/important' && unreadCount() ? `<span class="nav-badge">${unreadCount()}</span>` : ''}
+        <span>${item.label}</span>${item.path === '/important' && unreadCount() ? `<span class="nav-badge">${unreadCount()}</span>` : ''}
       </button>`).join('')}</div></nav>`;
   }
 
@@ -79,7 +93,7 @@
     const isDone = task.status === 'done' || task.status === 'closed';
     const dueClass = task.due.startsWith('overdue') ? ' overdue' : '';
     return `<article class="task-row${isDone ? ' is-done' : ''}" data-task-id="${task.id}">
-      <button class="status-dot ${task.status}" data-status-task="${task.id}" aria-label="${escapeHTML(statusLabel[task.status])}，点击切换状态" title="点击切换状态"></button>
+      <button class="status-dot ${task.status}" data-status-task="${task.id}" aria-label="${escapeHTML(statusLabel[task.status])}，点击切换状态" title="点击切换状态"><span class="status-dot-mark" aria-hidden="true"></span><span class="status-dot-label">${escapeHTML(statusLabel[task.status])}</span></button>
       <div class="task-content"><div class="task-title">${escapeHTML(task.title)}</div><div class="task-meta"><span class="${dueClass.trim()}">${escapeHTML(task.dueLabel)}</span><span>${statusLabel[task.status]}</span><span>${task.muted ? '已静音' : '未静音'}</span><span class="${task.important ? 'important' : ''}">${task.important ? '重要' : '普通'}</span><span>来源：${escapeHTML(task.source)}</span></div></div>
       <div class="task-actions"><button class="complete-btn" data-complete-task="${task.id}" ${isDone ? 'disabled' : ''}>${isDone ? '完成' : '完成'}</button></div>
     </article>`;
@@ -87,9 +101,9 @@
 
   function renderToday() {
     const actionable = state.tasks.filter(task => (task.due === 'today' || task.due.startsWith('overdue')) && task.status !== 'closed');
-    const todayNotice = todayCount() === 0 ? '<p class="notice">今天没有到期任务，先处理逾期或从底部添加一件事。</p>' : '';
-    const overdueNotice = overdueCount() === 0 ? '<p class="notice">没有逾期任务，今天的节奏还在掌控中。</p>' : '<p class="notice">逾期任务会留在这里，直到你把状态改成已完成或已关闭。</p>';
-    return shell(`${pageHeader('TUESDAY · 12月 1日', '今天先把重要的事收口。', '先看截止，再处理那些值得你亲自确认的消息。')}
+    const todayNotice = todayCount() === 0 ? '<p class="notice">今天没有到期任务；当前列表只显示逾期或今天到期的任务。</p>' : '';
+    const overdueNotice = overdueCount() === 0 ? '<p class="notice">当前没有逾期任务。</p>' : '<p class="notice">逾期任务会留在这里，直到状态改成已完成或已关闭。</p>';
+    return shell(`${pageHeader(todayLabel(), `今天有 ${todayCount()} 件到期任务。`, `其中 ${overdueCount()} 件逾期；列表按截止日和当前状态显示。`)}
       <div class="stat-strip"><strong><span class="dot"></span>今天 ${todayCount()} 件到期 / ${overdueCount()} 件逾期</strong><small>下拉刷新<br>数据量小，不自动加载更多</small></div>
       <section><div class="section-head"><h2>任务</h2><small>共 ${actionable.length} 条</small></div><div class="list">${actionable.length ? actionable.map(taskRow).join('') : `<div class="empty-state"><strong>今天没有到期任务</strong>把下一件事写进底部输入框，日期可以留空。</div>`}</div></section>
       ${todayNotice}${overdueNotice}`, true);
@@ -247,7 +261,7 @@
 
     if (event.target.closest('[data-export-ics]')) {
       const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Fortuna//Ross Self//CN'];
-      state.tasks.filter(task => task.status !== 'closed').forEach(task => lines.push('BEGIN:VEVENT', `UID:${task.id}@fortuna`, `SUMMARY:${task.title.replace(/[,;\\]/g, '')}`, 'DTSTART;VALUE=DATE:20261201', 'END:VEVENT'));
+      state.tasks.filter(task => task.status !== 'closed').forEach(task => lines.push('BEGIN:VEVENT', `UID:${task.id}@fortuna`, `SUMMARY:${task.title.replace(/[,;\\]/g, '')}`, `DTSTART;VALUE=DATE:${dateKey(new Date()).replace(/-/g, '')}`, 'END:VEVENT'));
       lines.push('END:VCALENDAR');
       const link = document.createElement('a'); link.href = URL.createObjectURL(new Blob([lines.join('\\r\\n')], { type: 'text/calendar' })); link.download = 'fortuna-this-week.ics'; link.click(); URL.revokeObjectURL(link.href); showToast('日历文件已导出');
     }
