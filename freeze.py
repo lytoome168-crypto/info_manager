@@ -13,45 +13,47 @@ import sys
 import time
 
 ROOT = pathlib.Path(__file__).parent
-FILES = [
+
+# 清单**不手抄**（Carter 2026-12-02 00:51）：按规则收集，手写白名单只用于"排除"，且每条给理由。
+# 背景：今晚两次"改了文件但冻结哈希没变"，都是因为文件根本没进清单（docs 草案、4 个新测试）。
+INCLUDE_GLOBS = [
+    "*.py",              # 顶层脚本
     "schema.sql",
-    "preflight.py",
-    "importer.py",
-    "derive_apply.py",
-    "verify_cites.py",
-    "notify.py",
-    "notify_daemon.py",
-    "heartbeat_check.py",
-    "serve.py",
-    "llm_adapter.py",
-    "groups.py",
-    "candidates.py",
-    "freeze.py",
-    "intent_norm.py",
-    "tests/schema_negative.py",
-    "tests/test_importer_c4.py",
-    "tests/test_c10.py",
-    "tests/test_verify_cites.py",
-    "tests/test_c17_scope.py",
-    "tests/test_watermarks_shape.py",
-    "tests/test_import_transaction.py",
-    "tests/test_bootstrap_steps.py",
-    "tests/test_notify_c9.py",
-    "tests/test_notify_daemon.py",
-    "tests/test_c5_delta.py",
-    "tests/test_serve_loopback.py",
-    "tests/test_serve_write.py",
-    "tests/test_llm_adapter.py",
-    "tests/test_model_manifest.py",
-    "tests/test_groups.py",
-    "tests/test_candidates.py",
-    "tests/test_documented_contract.py",
-    "models/MODEL.sha256.ref",
-    "README.md",
-    "app.py",
-    "docs/M2-EVIDENCE.md",
-    "docs/C5-C6-DRAFT.md",
+    "tests/*.py",        # 全部测试，不许漏
+    "docs/*.md",
+    "docs/*.sql",
+    "models/*.ref",      # 权重清单式冻结（权重本体不进清单，2GB 会让 sha256sum -c 每次多几秒）
 ]
+# 排除项：每条必须能说出"为什么不冻"
+EXCLUDES = {
+    "__pycache__": "编译缓存，非源码",
+    ".sandbox": "测试沙箱产物，可重建",
+    ".sandbox2": "测试沙箱产物，可重建",
+    ".cand": "候选抽样临时库",
+    ".shape": "临时形状探针",
+    ".stub": "测试桩目录",
+    ".wf": "工作流临时目录",
+    ".live": "真实库副本/沙箱，含真实数据，禁止进冻结核",
+    "data": "运行时数据目录（库文件），非源码",
+}
+
+
+def collect() -> list[str]:
+    """按规则收集；(路径, 是否命中排除) 只用于可读性，返回排序后的相对路径。"""
+    picked: set[str] = set()
+    for pat in INCLUDE_GLOBS:
+        for p in ROOT.glob(pat):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(ROOT).as_posix()
+            if any(part in EXCLUDES for part in rel.split("/")):
+                continue
+            picked.add(rel)
+    return sorted(picked)
+
+
+FILES = collect()
+
 FREEZE = ROOT / "FROZEN.sha256"
 
 

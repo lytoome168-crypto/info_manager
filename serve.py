@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
+import os
 import json
 import pathlib
 import re
@@ -29,6 +31,18 @@ TZ = datetime.timezone(datetime.timedelta(hours=8))
 BIND_HOST = "127.0.0.1"          # 唯一的监听地址（测试断言不含通配地址）
 TOKEN = secrets.token_urlsafe(18)
 DB_PATH = "data/profile.db"
+# 写端点总开关（Armand 2026-12-01 22:09）：daemon 在跑时，serve 的 POST 是第二个写者。
+# 默认开着（历史行为）；--no-writes 时 POST 一律 409，GET 不受影响。
+WRITES_ENABLED = True
+# 跨进程写闸（Carter 22:20）：POST 与 daemon 抢同一把锁；抢不到回 503，不排队、不半写。
+WRITE_LOCK_PATH = "data/write.lock"
+# 抢不到锁时最多等多久（秒）。**默认 0.5s**（Carter 2026-12-01 23:06 裁定；此前是 0 = 立即 503）。
+# 0.5s 是"轻争用"的等待，不是排队系统；实测 20 并发从 200:4/503:16 变成 200:20。
+# 上限 2s：超预算仍返回 503 + retry_after_s。注意与前端超时的配对：lock_wait 必须小于前端超时。
+# 实测口径（Armand 23:19）：2s 预算 + 外部持锁 3s -> POST 在 2.36s 返回 503，
+# 即"≤ 预算 + 一个重试粒度"；**上限不是精确值**。
+LOCK_WAIT_S = min(2.0, max(0.0, float(os.environ.get("PWA_LOCK_WAIT_S", "0.5"))))  # 上限 2s
+PRINT_TOKEN = False        # True 时启动行打印真 token（只给自动化测试用）
 
 TRANSITIONS = {
     ("todo", "in_progress"), ("todo", "done"), ("todo", "closed"),
@@ -62,8 +76,34 @@ def _rows(sql: str, args=()) -> list[dict]:
         con.close()
 
 
-def api_payload(path: str) -> dict:
+def api_payload(path: str, query: dict | None = None) -> dict:
     today = datetime.datetime.now(TZ).date().isoformat()
+    query = query or {}
+    # APP_NOW 优先：探针/测试要可复现（与 app.py 的确定性口径一致）
+    _env_now = os.environ.get("APP_NOW")
+    _now = (datetime.datetime.fromisoformat(_env_now) if _env_now
+            else datetime.datetime.now(TZ))
+    if path == "/api/candidates":
+        import ask
+        con = _connect()
+        try:
+            return ask.candidates_page(con, limit=int((query.get("limit") or ["20"])[0]))
+        finally:
+            con.close()
+    if path == "/api/ask/context":
+        import ask
+        con = _connect()
+        try:
+            return ask.context(con, _now.astimezone(TZ).date())
+        finally:
+            con.close()
+    if path == "/api/ask/answer":
+        import ask
+        con = _connect()
+        try:
+            return ask.answer(con, (query.get("q") or [""])[0], _now)
+        finally:
+            con.close()
     if path == "/api/today":
         return {"today": today, "items": _rows(
             "select item_id, status, due_date, muted, important from tasks "
@@ -116,8 +156,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):                      # noqa: N802
         path = self.path.split("?")[0]
+        query = {}
+        if "?" in self.path:
+            from urllib.parse import parse_qs
+            query = parse_qs(self.path.split("?", 1)[1])
         if path.startswith("/api/"):
-            payload = api_payload(path)
+            payload = api_payload(path, query)
             # 未知 /api：404，不用 200+error（Carter 11:05 第 2 条）
             self._json(200 if payload.get("error") != "not_found" else 404, payload)
             return
@@ -134,6 +178,10 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, html.encode(), "text/html; charset=utf-8")
 
     def do_POST(self):                     # noqa: N802
+        if not WRITES_ENABLED:
+            self._json(409, {"ok": False, "error": "writes_disabled",
+                             "note": "serve 以 --no-writes 启动；读端点可用，写端点关闭"})
+            return
         if self.headers.get("X-PWA-Token") != TOKEN:
             self._json(401, {"ok": False, "error": "token_required"})
             return
@@ -144,10 +192,17 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"ok": False, "error": "bad_json"})
             return
         path = self.path.split("?")[0]
+        import wlock
+        lock = wlock.try_acquire(WRITE_LOCK_PATH, wait_s=LOCK_WAIT_S)
+        if lock is None:                      # daemon 正在写：给出可判的 503，而不是等 5 秒后 500
+            self._json(503, {"ok": False, "error": "busy", "retry_after_s": 1})
+            return
         try:
             code, payload = handle_write(path, body)
         except sqlite3.Error as exc:
             code, payload = 500, {"ok": False, "error": f"db:{exc}"}
+        finally:
+            lock.release()
         self._json(code, payload)
 
     def log_message(self, *_a):
@@ -168,13 +223,19 @@ def handle_write(path: str, body: dict) -> tuple[int, dict]:
     con = _connect(write=True)
     try:
         # 幂等：同 key 重放 -> 返回首次结果（并发下靠主键冲突只写一次）
-        prev = con.execute("select result from write_ops where op_key=?", (op_key,)).fetchone()
+        prev = con.execute("select result, at from write_ops where op_key=?", (op_key,)).fetchone()
         if prev:
             con.close()
-            return 200, dict(json.loads(prev["result"]), replayed=True)
+            # Carter 23:06：重放**不许**带 created:true——它描述"这一次建了没有"，
+            # 重放这一次没有建。首次写入时间用 created_at 补回去。
+            first = json.loads(prev["result"])
+            return 200, dict(first, created=False, replayed=True, created_at=prev["at"])
 
         if path == "/api/task" and body.get("title"):
-            item_id = body.get("item_id") or f"pwa:{op_key[:8]}"
+            # item_id 用**整个 op_key 的哈希**，不许截前 8 位（Armand 22:44）：
+            # 前 8 位相同的两个不同请求会撞同一个 item_id，随后 `on conflict do nothing`
+            # 什么都不建，却仍然返回 created:true —— 前端以为成功，任务从此不存在。
+            item_id = body.get("item_id") or                 f"pwa:{hashlib.sha256(op_key.encode()).hexdigest()[:16]}"
             due = body.get("due_date")
             con.execute("""insert into derived(item_id,kind,origin,cites,authored_by,authored_at,pinned,
                            payload,derive_version,created_at,updated_at)
@@ -183,11 +244,16 @@ def handle_write(path: str, body: dict) -> tuple[int, dict]:
                         (item_id, "task", "owner_authored", "[]", "owner", _now(), 1,
                          json.dumps({"title": body["title"], "due_date": due}, ensure_ascii=False),
                          "pwa-1", _now(), _now()))
-            con.execute("""insert into tasks(item_id,intent_sha,origin_ref,due_date,status,important)
+            cur = con.execute("""insert into tasks(item_id,intent_sha,origin_ref,due_date,status,important)
                            values (?,?,?,?,?,?)
                            on conflict(item_id) do nothing""",
                         (item_id, f"pwa:{op_key}", f"pwa:{op_key}", due, "todo",
                          1 if body.get("important") else 0))
+            if not cur.rowcount:
+                # 显式 item_id 撞已有任务：**不许报 created:true**，也不许记审计
+                con.rollback()
+                con.close()
+                return 409, {"ok": False, "error": "item_id_exists", "item_id": item_id}
             result = {"ok": True, "item_id": item_id, "created": True}
             _audit(con, path, op_key, {"item_id": item_id})
 
@@ -201,11 +267,24 @@ def handle_write(path: str, body: dict) -> tuple[int, dict]:
             if to not in STATUSES:
                 con.close()
                 return 400, {"ok": False, "error": "bad_status"}
+            if to == row["status"]:
+                # 同态（重复点同一个按钮）：用户没做错什么，不该得 422。
+                # 回 200 + noop:true，**不写 audit、不改行**（否则 audit 会比真实变更多）。
+                con.close()
+                return 200, {"ok": True, "noop": True, "changed": False,
+                             "item_id": item_id, "status": to}
             if (row["status"], to) not in TRANSITIONS:
                 con.close()
-                return 409, {"ok": False, "error": "illegal_transition",
+                # Carter 23:06：语义不成立用 422，与并发冲突的 409 status_changed 分开
+                return 422, {"ok": False, "error": "illegal_transition",
                              "from": row["status"], "to": to}
-            con.execute("update tasks set status=? where item_id=?", (to, item_id))
+            cur = con.execute("update tasks set status=? where item_id=?", (to, item_id))
+            if cur.rowcount == 0:
+                # Carter 规则 1（Armand 22:54）：select 到 update 之间行若消失，必须显式失败，
+                # 不许返回 200。现在没有删除端点触发不了，但将来加删除/批量清理时这是唯一防线。
+                con.rollback()
+                con.close()
+                return 409, {"ok": False, "error": "status_changed", "item_id": item_id}
             result = {"ok": True, "item_id": item_id, "from": row["status"], "to": to}
             _audit(con, path, op_key, {"item_id": item_id, "from": row["status"], "to": to})
 
@@ -216,11 +295,15 @@ def handle_write(path: str, body: dict) -> tuple[int, dict]:
                 con.close()
                 return 400, {"ok": False, "error": "bad_state",
                              "allowed": ["unset", "collect_only", "audible"]}
-            con.execute("""insert into groups(platform, conv_id, state, updated_at)
+            cur = con.execute("""insert into groups(platform, conv_id, state, updated_at)
                            values (?,?,?,?)
                            on conflict(platform,conv_id) do update set
                              state=excluded.state, updated_at=excluded.updated_at""",
                         (platform, conv_id, state, _now()))
+            if cur.rowcount == 0:      # upsert 必然影响 1 行；若为 0 说明语义变了，不许静默成功
+                con.rollback()
+                con.close()
+                return 409, {"ok": False, "error": "state_not_written"}
             result = {"ok": True, "platform": platform, "conv_id": conv_id, "state": state}
             _audit(con, path, op_key, {"item_id": f"{platform}/{conv_id}", "state": state})
 
@@ -268,16 +351,30 @@ def handle_write(path: str, body: dict) -> tuple[int, dict]:
 
 
 def main(argv) -> int:
-    global DB_PATH
+    global DB_PATH, WRITES_ENABLED, PRINT_TOKEN, WRITE_LOCK_PATH
     port = 8765
     for i, a in enumerate(argv):
+        if a == "--no-writes":
+            WRITES_ENABLED = False
+        if a == "--print-token":
+            PRINT_TOKEN = True
+        if a == "--write-lock" and i + 1 < len(argv):
+            WRITE_LOCK_PATH = argv[i + 1]
         if a == "--db" and i + 1 < len(argv):
             DB_PATH = argv[i + 1]
         if a == "--port" and i + 1 < len(argv):
             port = int(argv[i + 1])
+    # 默认与 db 同目录：daemon 用的也是 <db 目录>/write.lock，两边必须指向同一个文件
+    if WRITE_LOCK_PATH == "data/write.lock":
+        WRITE_LOCK_PATH = str(pathlib.Path(DB_PATH).with_name("write.lock"))
     server = ThreadingHTTPServer((BIND_HOST, port), Handler)
     host, real_port = server.socket.getsockname()[:2]
-    print(f"serve bind={host}:{real_port} db={DB_PATH} token={TOKEN}", flush=True)
+    # 凭据不落 stdout（Armand 2026-12-01 22:17）：默认只打印指纹，客户端从页面 <meta> 取真 token。
+    # 需要它做脚本测试时显式 --print-token；那一行**不许贴进房间/文档/git**。
+    tok_field = f"token={TOKEN}" if PRINT_TOKEN else         f"token_fp={hashlib.sha256(TOKEN.encode()).hexdigest()[:8]}"
+    print(f"serve bind={host}:{real_port} db={DB_PATH} {tok_field} "
+          f"writes={'on' if WRITES_ENABLED else 'off'} lock={WRITE_LOCK_PATH} "
+          f"lock_wait={LOCK_WAIT_S:g}s", flush=True)
     # 读端点无鉴权：公网暴露必须由 Cloudflare Access 承担（Armand 2026-12-01 12:58）
     print("WARN 读端点(GET)无鉴权，仅 POST 校验 token；对外暴露前必须先配好 Access，"
           "并先用不带凭据的外部请求确认得到 302/403 而不是 200", flush=True)

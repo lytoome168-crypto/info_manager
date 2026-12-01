@@ -812,7 +812,12 @@ def cmd_candidates(args) -> int:
 
 def cmd_serve(args) -> int:
     import serve
-    return serve.main(["--db", args.db, "--port", str(args.port)])
+    argv = ["--db", args.db, "--port", str(args.port)]
+    if getattr(args, "no_writes", False):
+        argv.append("--no-writes")
+    if getattr(args, "print_token", False):
+        argv.append("--print-token")
+    return serve.main(argv)
 
 
 def cmd_bootstrap(args) -> int:
@@ -876,6 +881,10 @@ def main(argv) -> int:
     p.add_argument("--dry-run", dest="dry_run", action="store_true")
     p.add_argument("--accept", action="store_true")
     p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--no-writes", dest="no_writes", action="store_true",
+                   help="关闭 POST 写端点（daemon 在跑时不引入第二个写者）")
+    p.add_argument("--print-token", dest="print_token", action="store_true",
+                   help="启动行打印真 token（仅自动化测试；默认只打印指纹）")
     p.add_argument("--task")
     p.add_argument("--to")
     p.add_argument("--file")

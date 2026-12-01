@@ -44,6 +44,18 @@ def accept_path():
     c = db()
     import_records(c, [rec("2026-01-01T00:00:10+08:00", "h1", "原文")])
     s = import_records(c, [rec("2026-01-01T00:00:10+08:00", "h2", "改过的正文")], accept_conflicts=True)
+    # 事件数与表内行数是两个数（Armand 20:20）：同一 (四元组, old, new) 重复出现只累加 times_seen
+    r2 = rec("2026-11-01T09:00:00+08:00", "aaa111", "正文 A")
+    import_records(c, [r2])
+    before = c.execute("select count(*) from record_conflicts").fetchone()[0]
+    s1 = import_records(c, [rec("2026-11-01T09:00:00+08:00", "bbb222", "正文 B")])
+    after1 = c.execute("select count(*) from record_conflicts").fetchone()[0]
+    s2 = import_records(c, [rec("2026-11-01T09:00:00+08:00", "bbb222", "正文 B")])
+    after2 = c.execute("select count(*) from record_conflicts").fetchone()[0]
+    # 事件数每次都 +1（两次都是冲突），表内行数只在第一次 +1（唯一索引折叠，第二次只累加 times_seen）
+    print(("ok   " if (s1["conflicts"] == 1 and s2["conflicts"] == 1
+                      and after1 == before + 1 and after2 == after1)
+           else "FAIL ") + f"conflicts=事件数(1+1) / 行数 {before}->{after1}->{after2}（第二次只累加 times_seen）")
     oldbody = c.execute("select old_body, accepted_at from record_conflicts").fetchone()
     ok = s["accepted"] == 1 and oldbody["old_body"] == "原文" and oldbody["accepted_at"] is not None
     print(("ok   " if ok else "FAIL ") + f"--accept-conflicts 保留旧正文: {oldbody['old_body']!r}")

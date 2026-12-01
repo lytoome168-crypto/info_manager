@@ -26,7 +26,7 @@ def main():
         print("skip: 需要先 bootstrap 生成 .sandbox/profile.db")
         return 0
 
-    proc = subprocess.Popen([sys.executable, str(ROOT / "app.py"), "serve", "--db", db, "--port", "0"],
+    proc = subprocess.Popen([sys.executable, str(ROOT / "app.py"), "serve", "--db", db, "--port", "0", "--print-token"],
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                             encoding="utf-8", errors="replace", env=env)
     try:

@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS records (
   body          TEXT,
   content_types TEXT,                      -- json array
   addressee     TEXT,
+  mentions      INTEGER NOT NULL DEFAULT 0,   -- 被 @ 的人数（0 表示没 @ 人）
   content_hash  TEXT NOT NULL,
   hash12        TEXT NOT NULL,             -- 源给的 hash 前 12 位，绝不自己重算
   captured_at   TEXT NOT NULL,             -- 契约字段：绝不替代 sent_at
@@ -20,12 +21,38 @@ CREATE TABLE IF NOT EXISTS records (
   evidence      TEXT NOT NULL CHECK (evidence IN ('observed','reported')),
   manifest_sha  TEXT NOT NULL,             -- 引用必须可回溯到批次 MANIFEST
   imported_at   TEXT NOT NULL,
+  body_norm_hash TEXT,                     -- 归一化正文的哈希（算服务号重复率用，带 NORMS 版本）
   PRIMARY KEY (platform, conv_id, sent_at, rowid)
 );
 CREATE INDEX IF NOT EXISTS ix_records_conv_time ON records(platform, conv_id, sent_at);
 -- 洞1修正：SQLite 的 PK 对 NULL 不去重，(sent_at IS NULL) 的行会重复导入
 CREATE UNIQUE INDEX IF NOT EXISTS ux_records_no_ts
   ON records(platform, conv_id, rowid) WHERE sent_at IS NULL;
+-- 服务号判定要按 sender 聚合；没有这个索引时每个 sender 都要全表扫（Armand 19:00 实测 9.5 分钟）
+CREATE INDEX IF NOT EXISTS ix_records_sender ON records(sender_id);
+
+-- 群级排除清单：**落库，不靠命令行参数与人的记忆**（Armand 2026-12-01 23:59）
+-- 背景：incremental.py 不带 --exclude 时会把导入时排除的 agent 群当成新行灌回来（实测 42 行）
+CREATE TABLE IF NOT EXISTS conv_exclusions (
+  platform  TEXT NOT NULL DEFAULT 'qq',
+  conv_id   TEXT NOT NULL,
+  reason    TEXT NOT NULL,                -- 人可读的解释，例如 'agent_group_self_reference'
+  added_at  TEXT NOT NULL,                -- Carter 00:05 的列名
+  added_by  TEXT NOT NULL DEFAULT 'owner',
+  PRIMARY KEY (platform, conv_id)
+);
+
+-- 服务号集合的缓存（Carter 19:05）：只在有新行时重算，且最多每天一次
+CREATE TABLE IF NOT EXISTS service_cache (
+  cache_key      TEXT PRIMARY KEY,
+  payload        TEXT NOT NULL,            -- JSON 数组
+  computed_at    TEXT NOT NULL,
+  max_imported_at TEXT,                    -- 全局单调的"有没有新行"判据（**不能用 max(rowid)**，rowid 只在群内单调）
+  row_count      INTEGER NOT NULL DEFAULT 0, -- 与 max_imported_at 组成双键：同一秒分两批导入时只有它能发现新行
+  distinct_imported_at INTEGER NOT NULL DEFAULT 0,  -- 四元组的第三项（Carter 19:34）：挡住"删一批又补一批同数量"
+  norm_version   TEXT NOT NULL,            -- 算法版本；变更必须让缓存失效
+  sender_count   INTEGER NOT NULL DEFAULT 0
+);
 
 -- 2) 导入冲突：--accept-conflicts 覆盖时旧正文整条留档，不抹历史
 CREATE TABLE IF NOT EXISTS record_conflicts (
@@ -144,7 +171,8 @@ CREATE TABLE IF NOT EXISTS groups (
 CREATE TABLE IF NOT EXISTS candidates (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   platform TEXT NOT NULL, conv_id TEXT NOT NULL,
-  source_key TEXT NOT NULL UNIQUE,        -- conv_id|sent_at|rowid，防重复
+  source_key TEXT NOT NULL UNIQUE,        -- conv_id|sent_at|rowid，防重复（**不要靠拆它取字段**）
+  sent_at TEXT,                           -- 消息时间（与 source_key 里那段同值；排序/过滤只认这一列）
   reason TEXT NOT NULL,                   -- mention/order/deadline/announcement
   related INTEGER NOT NULL DEFAULT 0,
   popup INTEGER NOT NULL DEFAULT 0,       -- 由 groups.decide() 决定（R2′ 可无视静默）
@@ -157,6 +185,7 @@ CREATE TABLE IF NOT EXISTS candidates (
 );
 
 -- 5d) 候选扫描水位（像 watermarks）：每群只扫新消息；首次回溯产物不许发
+CREATE INDEX IF NOT EXISTS ix_candidates_sent ON candidates(reason, sent_at);
 CREATE TABLE IF NOT EXISTS candidate_cursors (
   platform TEXT NOT NULL, conv_id TEXT NOT NULL,
   last_sent_at TEXT, last_rowid INTEGER,

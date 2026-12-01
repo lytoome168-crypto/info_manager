@@ -50,16 +50,22 @@ def _invalidate_citers(db, r, reason: str) -> int:
 
 def import_records(db: sqlite3.Connection, rows: Iterable[Mapping], *, accept_conflicts: bool = False,
                    commit: bool = True) -> dict:
+    # conflicts = **事件数**（每次遇到"同键不同正文"就 +1）
+    # conflict_rows = **表内行数**（唯一索引按 (四元组, old_hash12, new_hash12) 折叠，重复只累加 times_seen）
+    # 两者不相等是正常的：真语料上 62 事件 / 60 行（Armand 20:20 指出我报错了口径）
     stats = {"inserted": 0, "noop": 0, "conflicts": 0, "accepted": 0, "invalidated_items": 0}
     for r in rows:
         state, old = _find(db, r)
         if state == "absent":
+            from candidates import _norm_hash      # 入库时就算归一化哈希（Carter 19:05）
             db.execute("""insert into records(platform,conv_id,sent_at,rowid,sender_id,sender_unknown,body,
-                          content_types,addressee,content_hash,hash12,captured_at,source_ref,evidence,manifest_sha,imported_at)
-                          values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                          content_types,addressee,body_norm_hash,content_hash,hash12,captured_at,source_ref,
+                          evidence,manifest_sha,imported_at)
+                          values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                        (r["platform"], r["conv_id"], r["sent_at"], r["rowid"], r.get("sender_id"),
                         int(r.get("sender_unknown", 0)), r.get("body"),
                         json.dumps(r.get("content_types", []), ensure_ascii=False), r.get("addressee"),
+                        _norm_hash(r.get("body") or ""),
                         r["content_hash"], r["hash12"], r["captured_at"], r.get("source_ref"),
                         r.get("evidence", "observed"), r["manifest_sha"], _now()))
             stats["inserted"] += 1
@@ -88,6 +94,7 @@ def import_records(db: sqlite3.Connection, rows: Iterable[Mapping], *, accept_co
                 stats["accepted"] += 1
     if commit:
         db.commit()
+    stats["conflict_rows"] = db.execute("select count(*) from record_conflicts").fetchone()[0]
     return stats
 
 def _old_body(db, r) -> str | None:

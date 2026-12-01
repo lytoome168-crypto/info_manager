@@ -199,7 +199,25 @@ def _deliver_pending_outbox(con, chat: str | None, mingle: str, now_iso: str,
 
 
 def one_round(db_path: str, chat: str | None, mingle: str, deliver_on: bool,
-              mute_path: pathlib.Path | None = None) -> dict:
+              mute_path: pathlib.Path | None = None,
+              lock_path: pathlib.Path | None = None) -> dict:
+    # 跨进程写闸（Carter 22:20）：抢不到就跳过本轮，不排队、不半写。
+    # 抢不到要让调用方看得见，所以返回 skipped_by_lock 而不是静默继续。
+    import wlock
+    lock_path = lock_path or pathlib.Path(db_path).with_name("write.lock")
+    lock = wlock.try_acquire(lock_path)
+    if lock is None:
+        return {"skipped_by_lock": 1, "stats": {}, "items": [], "delivered": 0,
+                "deliver_failed": 0, "gave_up": 0, "retry_waiting": 0, "deferred": 0,
+                "possible_duplicate": 0, "config_errors": 0, "deliver_failed_other": 0}
+    try:
+        return _one_round_locked(db_path, chat, mingle, deliver_on, mute_path)
+    finally:
+        lock.release()
+
+
+def _one_round_locked(db_path: str, chat: str | None, mingle: str, deliver_on: bool,
+                      mute_path: pathlib.Path | None = None) -> dict:
     con = _connect(db_path)
     plan = _with_retry(lambda: notify.apply(con, _now(), dry_run=not deliver_on))
     sent, failed, gave_up, waiting, dup_risk, config_errors = 0, 0, 0, 0, 0, 0
@@ -319,6 +337,8 @@ def main(argv) -> int:
     ap.add_argument("--mute-file", default=None, help="静音标记文件（建议绝对路径）")
     # 存活证据（Armand 14:42）：每轮写 {round, at, pid}；由 heartbeat_check.py 读，Mingle --check 唤醒
     ap.add_argument("--heartbeat-file", default=None, help="心跳文件（每轮写一次，建议绝对路径）")
+    ap.add_argument("--write-lock", default=None,
+                    help="跨进程写闸文件（默认与 db 同目录的 write.lock，与 serve 共用）")
     ap.add_argument("--reset-failed", action="store_true",
                     help="清 gave_up/attempts 并写审计（默认仍是终态，不自动重试）")
     ap.add_argument("--only", default=None, help="只复活某个 task_id")
@@ -347,17 +367,22 @@ def main(argv) -> int:
         return 75
 
     rounds = 0
+    skipped_by_lock_total = 0
     while not _should_stop:
-        plan = one_round(a.db, a.to, a.mingle, a.deliver, mute_path)
+        plan = one_round(a.db, a.to, a.mingle, a.deliver, mute_path,
+                         pathlib.Path(a.write_lock) if a.write_lock else None)
         rounds += 1
+        skipped_by_lock_total += plan.get("skipped_by_lock", 0)
         if hb_path is not None:
             _write_heartbeat(hb_path, rounds)
         print(json.dumps({"round": rounds, "deliver": a.deliver,
+                          "skipped_by_lock": plan.get("skipped_by_lock", 0),
+                          "skipped_by_lock_total": skipped_by_lock_total,
                           "stats": plan["stats"], "delivered": plan["delivered"],
                           "deliver_failed": plan["deliver_failed"], "gave_up": plan["gave_up"],
                           "retry_waiting": plan["retry_waiting"],
                           "possible_duplicate": plan["possible_duplicate"],
-                          "claim_timeout": plan["claim_timeout"],
+                          "claim_timeout": plan.get("claim_timeout", CLAIM_LEASE_SECONDS),
                           "config_errors": plan["config_errors"],
                           "deliver_failed_other": plan["deliver_failed_other"]},
                          ensure_ascii=False), flush=True)
