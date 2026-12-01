@@ -58,7 +58,8 @@ def main(argv=None):
             if not good:
                 print("       " + (out.stdout or out.stderr).strip().splitlines()[0][:160])
             frozen = (dest / "FROZEN.sha256").read_bytes()
-            rc += ok(f"{br}: 清单本身不含 CRLF（{frozen.count(b(chr(13)).decode() if False else b'')}）",
+            rc += ok(f"{br}: 清单本身不含 CRLF", b"
+" not in frozen)
                      b"\r\n" not in frozen)
 
     print(f"FAILS {rc}")
