@@ -1,9 +1,15 @@
 # 权重与模型（研究许可，不进仓库）
 models/
 *.gguf
-# 运行期产物
+# 只忽略"运行期产生的点目录"——原来写的是 `.*/`，它把 .github/ 也忽略了，
+# 于是 CI workflow 永远提交不进仓库（2026-12-02 03:38 发现）
 .sandbox*/
-.*/
+.cand/
+.shape*/
+.stub*/
+.wf*/
+.live*/
+.tmp*/
 live/
 logs/
 *.db
