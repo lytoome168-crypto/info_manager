@@ -24,6 +24,8 @@ def main():
     db = str(ROOT / ".sandbox" / "profile.db")
     if not pathlib.Path(db).exists():
         print("skip: 需要先 bootstrap 生成 .sandbox/profile.db")
+        print("SKIPPED 1（无沙箱库）")
+        print("FAILS 0")
         return 0
 
     proc = subprocess.Popen([sys.executable, str(ROOT / "app.py"), "serve", "--db", db, "--port", "0", "--print-token"],

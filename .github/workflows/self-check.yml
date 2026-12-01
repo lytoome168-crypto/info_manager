@@ -22,20 +22,18 @@ jobs:
       - name: 清单自检（连跑两次，同哈希才算稳）
         shell: bash
         run: |
-          python freeze.py --check-only
-          python freeze.py --check-only
+          # 显式判：freeze --check-only 失败退 1；两次都必须 0，且输出同哈希
+          python freeze.py --check-only > a.txt || { cat a.txt; exit 1; }
+          python freeze.py --check-only > b.txt || { cat b.txt; exit 1; }
+          diff a.txt b.txt || { echo "两次冻结输出不同"; exit 1; }
+          cat a.txt
 
-      - name: 全量测试
+      - name: 全量测试（分别计数 pass/fail/skip）
         shell: bash
         run: |
-          # 判据用**退出码**，不 grep "FAILS 0"：有些用例在没有前置条件时会 skip 并正常退出 0
-          # （test_serve_loopback 需要先 bootstrap；test_model_manifest 在无权重文件时 skip）。
-          # grep 会把"skip"判成红，那不是它要说的事。
-          set -e
-          for f in tests/*.py; do
-            echo "== $f"
-            python "$f" > /tmp/out.txt 2>&1 || { cat /tmp/out.txt; echo "FAILED: $f"; exit 1; }
-          done
+          # 判据用退出码，并且**分别计数**：skip 不是失败，但必须看得见
+          # （Carter 2026-12-02 04:21：skip 必须打印自己的结束行，CI 分别计 pass/fail/skip）
+          python tests/run_all.py
 
       - name: 仓库自证（零配置 clone -> check -> 用例）
         shell: bash

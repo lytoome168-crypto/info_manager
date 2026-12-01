@@ -23,6 +23,7 @@ def main():
         # 否则"合入后 CI 首跑必红"，红因不是代码）。adapter 的行为仍由下面几条无权重用例覆盖。
         print("skip: 无 models/MODEL.sha256.ref（权重不进仓库，CI/新 clone 上必然没有）")
         _no_ref_checks()
+        print("SKIPPED 1（无权重清单）")
         print("FAILS 0")
         return 0
     ref = {}
