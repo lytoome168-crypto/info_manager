@@ -93,8 +93,9 @@ def main():
                  st == 404 and b.get("error") == "task_not_found")
 
         st, b = post(f"/api/task/{item}/due", {"due": "2026-12-09", "idempotency_key": "d2"})
-        rc += ok(f"重放 d2 -> 200 created=false replayed=true（{st}）",
-                 st == 200 and b.get("replayed") is True and b.get("created") is False)
+        # Armad 10:11：`created` 在 /due 上是空词（没有东西被创建）-> 重放里不再带它
+        rc += ok(f"重放 d2 -> 200 replayed=true 且**不带 created**（{st} keys={sorted(b)}）",
+                 st == 200 and b.get("replayed") is True and "created" not in b)
 
         con = sqlite3.connect(str(db))
         due_now = con.execute("select due_date from tasks where item_id=?", (item,)).fetchone()[0]

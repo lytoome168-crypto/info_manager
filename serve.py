@@ -267,7 +267,13 @@ def handle_write(path: str, body: dict) -> tuple[int, dict]:
             # Carter 23:06：重放**不许**带 created:true——它描述"这一次建了没有"，
             # 重放这一次没有建。首次写入时间用 created_at 补回去。
             first = json.loads(prev["result"])
-            return 200, dict(first, created=False, replayed=True, created_at=prev["at"])
+            # `created` 只在**建资源**那个端点有意义（`/api/task`）。改期、改状态、静音的
+            # 重放里带 `created:false` 是个空词，前端会读成"这次没建成"（Armand 2026-12-02 10:11）。
+            # 所以：原结果里有 created 才把它置 false，没有就不加这个键。
+            replay = dict(first, replayed=True, created_at=prev["at"])
+            if "created" in first:
+                replay["created"] = False
+            return 200, replay
 
         if path == "/api/task" and body.get("title"):
             # item_id 用**整个 op_key 的哈希**，不许截前 8 位（Armand 22:44）：

@@ -36,8 +36,8 @@ IGNORE = shutil.ignore_patterns(".sandbox*", ".git", "__pycache__", "*.db", "*.l
 # 判 survived 时必须能写出最后一项；写不出来的只能是 neutralised / invalid_mutant（Carter 00:05）
 MUTATIONS = [
     ("replay_created_false_to_true", "serve.py",
-     'dict(first, created=False, replayed=True, created_at=prev["at"])',
-     'dict(first, created=True, replayed=True, created_at=prev["at"])',
+     'replay["created"] = False',
+     'replay["created"] = True',
      "replay", "killed", "重放响应里的 created 字段"),
     ("same_state_200_to_422", "serve.py",
      'return 200, {"ok": True, "noop": True, "changed": False,',
