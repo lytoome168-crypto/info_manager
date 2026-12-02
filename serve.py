@@ -365,6 +365,41 @@ def handle_write(path: str, body: dict) -> tuple[int, dict]:
             result = {"ok": True, "item_id": item_id, "important": important}
             _audit(con, path, op_key, {"item_id": item_id, "important": important})
 
+        elif re.fullmatch(r"/api/task/[^/]+/due", path):
+            # Carter 2026-12-02 09:53：改到期日（前端 v2/v3 都在用，后端原来没有）
+            item_id = path.split("/")[3]
+            raw = body.get("due", body.get("due_date"))
+            if raw is not None and (not isinstance(raw, str) or
+                                    not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw)):
+                con.close()
+                return 422, {"ok": False, "error": "bad_due", "got": raw,
+                             "allowed": "YYYY-MM-DD 或 null（清空）"}
+            if raw is not None:
+                try:
+                    datetime.date.fromisoformat(raw)     # 挡 2026-02-30 这类"格式对、日期不存在"
+                except ValueError:
+                    con.close()
+                    return 422, {"ok": False, "error": "bad_due", "got": raw,
+                                 "why": "日期不存在"}
+            row = con.execute("select due_date from tasks where item_id=?", (item_id,)).fetchone()
+            if row is None:
+                con.close()
+                return 404, {"ok": False, "error": "task_not_found"}
+            old_due = row["due_date"]
+            if old_due == raw:
+                # 同值：不写、不记审计，但也不是错误（与 status 的同态 noop 同口径）
+                con.close()
+                return 200, {"ok": True, "item_id": item_id, "from": old_due, "to": raw,
+                             "changed": False}
+            cur = con.execute("update tasks set due_date=? where item_id=?", (raw, item_id))
+            if cur.rowcount == 0:            # select 与 update 之间行变了/没了
+                con.rollback()
+                con.close()
+                return 409, {"ok": False, "error": "status_changed", "item_id": item_id}
+            result = {"ok": True, "item_id": item_id, "from": old_due, "to": raw, "changed": True}
+            # due_date 变了是业务变更，必须落审计（与 status 同）
+            _audit(con, path, op_key, {"item_id": item_id, "from": old_due, "to": raw})
+
         else:
             con.close()
             return 404, {"ok": False, "error": "not_found"}
